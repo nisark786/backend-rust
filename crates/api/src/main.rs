@@ -3,7 +3,7 @@ use std::process::ExitCode;
 use api::config::Config;
 use api::router;
 use tokio::net::TcpListener;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
@@ -15,6 +15,32 @@ async fn main() -> ExitCode {
         Err(err) => {
             error!(error = %err, "failed to load configuration");
             return ExitCode::FAILURE;
+        }
+    };
+
+    let _pool = match config.database_url.as_deref() {
+        Some(url) => match infra::db::connect_pool(url, config.db_max_connections).await {
+            Ok(pool) => match infra::db::ping_db(&pool).await {
+                Ok(()) => {
+                    info!(
+                        max_connections = config.db_max_connections,
+                        "connected to PostgreSQL database"
+                    );
+                    Some(pool)
+                }
+                Err(err) => {
+                    error!(error = %err, "PostgreSQL ping failed");
+                    return ExitCode::FAILURE;
+                }
+            },
+            Err(err) => {
+                error!(error = %err, "failed to connect to PostgreSQL");
+                return ExitCode::FAILURE;
+            }
+        },
+        None => {
+            warn!("DATABASE_URL is not set; starting without database connection");
+            None
         }
     };
 
