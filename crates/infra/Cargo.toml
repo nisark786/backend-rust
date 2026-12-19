@@ -1,0 +1,12 @@
+[package]
+name = "infra"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+domain.workspace = true
+app.workspace = true
+
+[lints]
+workspace = true
