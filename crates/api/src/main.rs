@@ -1,6 +1,81 @@
 use std::process::ExitCode;
 
-fn main() -> ExitCode {
-    println!("manufacturing-wholesale-os api workspace initialized");
+use api::config::Config;
+use api::router;
+use tokio::net::TcpListener;
+use tracing::{error, info};
+use tracing_subscriber::EnvFilter;
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    init_tracing();
+
+    let config = match Config::from_env() {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            error!(error = %err, "failed to load configuration");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let listener = match TcpListener::bind(config.bind_addr).await {
+        Ok(listener) => listener,
+        Err(err) => {
+            error!(addr = %config.bind_addr, error = %err, "failed to bind TCP listener");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    info!(
+        app_env = %config.app_env,
+        addr = %config.bind_addr,
+        "starting api server"
+    );
+
+    if let Err(err) = axum::serve(listener, router())
+        .with_graceful_shutdown(shutdown_signal())
+        .await
+    {
+        error!(error = %err, "server error");
+        return ExitCode::FAILURE;
+    }
+
+    info!("api server stopped cleanly");
     ExitCode::SUCCESS
+}
+
+fn init_tracing() {
+    let filter =
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info,api=debug"));
+    tracing_subscriber::fmt().with_env_filter(filter).init();
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        if let Err(err) = tokio::signal::ctrl_c().await {
+            error!(error = %err, "failed to listen for Ctrl+C");
+        }
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sig) => {
+                sig.recv().await;
+            }
+            Err(err) => {
+                error!(error = %err, "failed to install SIGTERM handler");
+            }
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        () = ctrl_c => {}
+        () = terminate => {}
+    }
+
+    info!("shutdown signal received, draining connections");
 }

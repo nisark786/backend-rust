@@ -9,9 +9,18 @@ name = "api"
 path = "src/main.rs"
 
 [dependencies]
+axum.workspace = true
+serde.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
 domain.workspace = true
 app.workspace = true
 infra.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+tower.workspace = true
 
 [lints]
 workspace = true
