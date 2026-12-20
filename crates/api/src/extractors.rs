@@ -5,6 +5,7 @@ use axum::extract::FromRequestParts;
 use axum::http::StatusCode;
 use axum::http::request::Parts;
 use axum::response::{IntoResponse, Response};
+use axum_extra::extract::CookieJar;
 use domain::auth::AuthClaims;
 use serde::Serialize;
 use uuid::Uuid;
@@ -43,21 +44,17 @@ impl FromRequestParts<AppState> for AuthContext {
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
-        let cookie_header = parts
-            .headers
-            .get(axum::http::header::COOKIE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
+        let jar = CookieJar::from_request_parts(parts, state)
+            .await
+            .map_err(|_| AuthRejection("missing cookies".to_string()))?;
 
-        let access_token = cookie_header
-            .split(';')
-            .map(str::trim)
-            .find_map(|cookie| cookie.strip_prefix("access_token="))
+        let access_token = jar
+            .get("access_token")
             .ok_or_else(|| AuthRejection("missing access token".to_string()))?;
 
         let claims = state
             .jwt_service
-            .decode_access_token(access_token)
+            .decode_access_token(access_token.value())
             .map_err(|_| AuthRejection("invalid or expired token".to_string()))?;
 
         Ok(AuthContext {

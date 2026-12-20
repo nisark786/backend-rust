@@ -33,6 +33,7 @@ sha2 = "0.10"
 rand = "0.9"
 hex = "0.4"
 thiserror = "2"
+time = "0.3"
 domain = { path = "crates/domain" }
 app = { path = "crates/app" }
 infra = { path = "crates/infra" }

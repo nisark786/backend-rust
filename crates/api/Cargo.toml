@@ -24,6 +24,7 @@ domain.workspace = true
 app.workspace = true
 infra.workspace = true
 sqlx.workspace = true
+time.workspace = true
 
 [dev-dependencies]
 tower.workspace = true

@@ -3,12 +3,12 @@
 use app::auth::AuthService;
 use axum::Json;
 use axum::extract::State;
-use axum::http::StatusCode;
-use axum::http::header::SET_COOKIE;
-use axum::response::{IntoResponse, Response};
+use axum_extra::extract::CookieJar;
+use axum_extra::extract::cookie::{Cookie, SameSite};
 use domain::auth::{IdentifyResponse, LoginRequest};
 use domain::rbac::PhoneNumber;
 use serde::{Deserialize, Serialize};
+use time::Duration;
 use uuid::Uuid;
 
 use crate::error::ApiError;
@@ -68,30 +68,53 @@ fn build_auth_service(
     }
 }
 
-fn set_token_cookies(access_token: &str, refresh_token: &str, is_production: bool) -> Vec<String> {
-    let secure = if is_production { "; Secure" } else { "" };
-
-    vec![
-        format!("access_token={access_token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=900{secure}"),
-        format!(
-            "refresh_token={refresh_token}; HttpOnly; SameSite=Lax; Path=/auth; Max-Age=604800{secure}"
-        ),
-    ]
+fn is_production() -> bool {
+    std::env::var("APP_ENV")
+        .map(|v| v == "production")
+        .unwrap_or(false)
 }
 
-fn clear_token_cookies(is_production: bool) -> Vec<String> {
-    let secure = if is_production { "; Secure" } else { "" };
+fn build_access_cookie(token: &str) -> Cookie<'static> {
+    let mut builder = Cookie::build(("access_token", token.to_string()))
+        .http_only(true)
+        .same_site(SameSite::Lax)
+        .path("/")
+        .max_age(Duration::minutes(15));
+    if is_production() {
+        builder = builder.secure(true);
+    }
+    builder.build()
+}
 
-    vec![
-        format!("access_token=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0{secure}"),
-        format!("refresh_token=; HttpOnly; SameSite=Lax; Path=/auth; Max-Age=0{secure}"),
-    ]
+fn build_refresh_cookie(token: &str) -> Cookie<'static> {
+    let mut builder = Cookie::build(("refresh_token", token.to_string()))
+        .http_only(true)
+        .same_site(SameSite::Lax)
+        .path("/auth")
+        .max_age(Duration::days(7));
+    if is_production() {
+        builder = builder.secure(true);
+    }
+    builder.build()
+}
+
+fn build_expired_cookie(name: &str, path: &str) -> Cookie<'static> {
+    let mut builder = Cookie::build((name.to_string(), String::new()))
+        .http_only(true)
+        .same_site(SameSite::Lax)
+        .path(path.to_string())
+        .max_age(Duration::ZERO);
+    if is_production() {
+        builder = builder.secure(true);
+    }
+    builder.build()
 }
 
 pub async fn login(
     State(state): State<AppState>,
+    jar: CookieJar,
     Json(body): Json<LoginBody>,
-) -> Result<Response, ApiError> {
+) -> Result<(CookieJar, Json<LoginResponseBody>), ApiError> {
     let phone = PhoneNumber::parse(&body.phone_number)
         .map_err(|_| app::error::AppError::Auth(domain::auth::AuthError::InvalidCredentials))?;
 
@@ -106,124 +129,59 @@ pub async fn login(
         .await
         .map_err(ApiError::from)?;
 
-    let is_production = std::env::var("APP_ENV")
-        .map(|v| v == "production")
-        .unwrap_or(false);
+    let jar = jar
+        .add(build_access_cookie(&result.tokens.access_token))
+        .add(build_refresh_cookie(&result.tokens.refresh_token));
 
-    let cookies = set_token_cookies(
-        &result.tokens.access_token,
-        &result.tokens.refresh_token,
-        is_production,
-    );
-
-    let mut response = (
-        StatusCode::OK,
+    Ok((
+        jar,
         Json(LoginResponseBody {
             user_id: result.user_id,
             business_id: result.business_id,
             full_name: result.full_name,
             permissions: result.permissions,
         }),
-    )
-        .into_response();
-
-    for cookie in cookies {
-        response
-            .headers_mut()
-            .append(SET_COOKIE, cookie.parse().expect("valid cookie header"));
-    }
-
-    Ok(response)
+    ))
 }
 
 pub async fn refresh(
     State(state): State<AppState>,
-    headers: axum::http::HeaderMap,
-) -> Result<Response, ApiError> {
-    let cookie_header = headers
-        .get(axum::http::header::COOKIE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-
-    let refresh_token = cookie_header
-        .split(';')
-        .map(str::trim)
-        .find_map(|c| c.strip_prefix("refresh_token="))
-        .ok_or(app::error::AppError::Auth(
-            domain::auth::AuthError::InvalidCredentials,
-        ))?;
+    jar: CookieJar,
+) -> Result<(CookieJar, Json<RefreshResponseBody>), ApiError> {
+    let refresh_token = jar.get("refresh_token").ok_or(app::error::AppError::Auth(
+        domain::auth::AuthError::InvalidCredentials,
+    ))?;
 
     let auth_service = build_auth_service(&state);
     let result = auth_service
-        .refresh(refresh_token)
+        .refresh(refresh_token.value())
         .await
         .map_err(ApiError::from)?;
 
-    let is_production = std::env::var("APP_ENV")
-        .map(|v| v == "production")
-        .unwrap_or(false);
+    let jar = jar
+        .add(build_access_cookie(&result.tokens.access_token))
+        .add(build_refresh_cookie(&result.tokens.refresh_token));
 
-    let cookies = set_token_cookies(
-        &result.tokens.access_token,
-        &result.tokens.refresh_token,
-        is_production,
-    );
-
-    let mut response = (
-        StatusCode::OK,
-        Json(RefreshResponseBody { refreshed: true }),
-    )
-        .into_response();
-
-    for cookie in cookies {
-        response
-            .headers_mut()
-            .append(SET_COOKIE, cookie.parse().expect("valid cookie header"));
-    }
-
-    Ok(response)
+    Ok((jar, Json(RefreshResponseBody { refreshed: true })))
 }
 
 pub async fn logout(
     State(state): State<AppState>,
-    headers: axum::http::HeaderMap,
-) -> Result<Response, ApiError> {
-    let cookie_header = headers
-        .get(axum::http::header::COOKIE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-
-    if let Some(refresh_token) = cookie_header
-        .split(';')
-        .map(str::trim)
-        .find_map(|c| c.strip_prefix("refresh_token="))
-    {
+    jar: CookieJar,
+) -> Result<(CookieJar, Json<LogoutResponseBody>), ApiError> {
+    if let Some(refresh_token) = jar.get("refresh_token") {
         let auth_service = build_auth_service(&state);
         auth_service
-            .logout(refresh_token)
+            .logout(refresh_token.value())
             .await
             .map_err(ApiError::from)?;
     }
 
-    let is_production = std::env::var("APP_ENV")
-        .map(|v| v == "production")
-        .unwrap_or(false);
+    let jar = jar
+        .add(build_expired_cookie("access_token", "/"))
+        .add(build_expired_cookie("refresh_token", "/auth"));
 
-    let cookies = clear_token_cookies(is_production);
-
-    let mut response = (
-        StatusCode::OK,
-        Json(LogoutResponseBody { logged_out: true }),
-    )
-        .into_response();
-
-    for cookie in cookies {
-        response
-            .headers_mut()
-            .append(SET_COOKIE, cookie.parse().expect("valid cookie header"));
-    }
-
-    Ok(response)
+    Ok((jar, Json(LogoutResponseBody { logged_out: true })))
 }
 
 pub async fn identify(
