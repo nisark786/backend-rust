@@ -18,14 +18,15 @@ impl PgRefreshTokenLookup {
 }
 
 impl RefreshTokenLookup for PgRefreshTokenLookup {
-    /// Find a session by its token hash. Uses the permissive refresh_read SELECT
-    /// policy — no tenant context required. App code always supplies WHERE token_hash = $1.
+    /// Find a session by its token hash via the SECURITY DEFINER function
+    /// `resolve_refresh_session`, which runs as `tracestack_auth_fn` and
+    /// has a narrowly scoped SELECT policy. tracestack_app has no direct
+    /// unrestricted SELECT on refresh_sessions.
     async fn find_by_hash(&self, token_hash: &str) -> Result<Option<RefreshSessionRow>, AppError> {
         let row = sqlx::query(
             "SELECT id, user_id, business_id, family_id, token_hash,
                     expires_at, revoked_at, replaced_by_id
-             FROM refresh_sessions
-             WHERE token_hash = $1",
+             FROM resolve_refresh_session($1)",
         )
         .bind(token_hash)
         .fetch_optional(&self.pool)

@@ -19,8 +19,15 @@ serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
 
+[features]
+# Enables integration tests that require a running PostgreSQL instance.
+# Tests fail (not skip) when DATABASE_URL_TEST is unset.
+# Run with: DATABASE_URL_TEST=... cargo test -p infra --features postgres-integration-tests
+postgres-integration-tests = []
+
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+futures = "0.3"
 
 [lints]
 workspace = true
