@@ -13,7 +13,6 @@
 //!   because no business context is active.
 //!
 
-
 use app::auth::MeRepository;
 use app::error::AppError;
 use domain::auth::{AuthError, IdentifyBusinessRow, MeResponse};
@@ -37,20 +36,25 @@ impl MeRepository for PgMeRepository {
         user_id: Uuid,
         business_id: Uuid,
         membership_id: Uuid,
-        session_id:Uuid,auth_version: i32,
+        session_id: Uuid,
+        auth_version: i32,
     ) -> Result<MeResponse, AppError> {
-use super::access::{db,tenant,load};
-let a={
-let mut tx=self.pool.begin().await.map_err(db)?;
-tenant(&mut tx,business_id).await?;
-let valid:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM refresh_sessions WHERE id=Result<MeResponse, AppError> { AND user_id=$2 AND business_id=$3 AND revoked_at IS NULL AND expires_at>clock_timestamp())").bind(session_id).bind(user_id).bind(business_id).fetch_one(&mut *tx).await.map_err(db)?;
-if !valid{return Err(AuthError::TokenRevoked.into())}
-let a=load(&mut tx,user_id,business_id).await?;
-if a.id!=membership_id||a.version!=auth_version{return Err(AuthError::TokenRevoked.into())}
-tx.commit().await.map_err(db)?;
-a
-};
-let businesses = {
+        use super::access::{db, load, tenant};
+        let a = {
+            let mut tx = self.pool.begin().await.map_err(db)?;
+            tenant(&mut tx, business_id).await?;
+            let valid:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM refresh_sessions WHERE id=$1 AND user_id=$2 AND business_id=$3 AND revoked_at IS NULL AND coalesce(absolute_deadline,expires_at)>clock_timestamp() AND expires_at>clock_timestamp())").bind(session_id).bind(user_id).bind(business_id).fetch_one(&mut *tx).await.map_err(db)?;
+            if !valid {
+                return Err(AuthError::TokenRevoked.into());
+            }
+            let a = load(&mut tx, user_id, business_id).await?;
+            if a.id != membership_id || a.version != auth_version {
+                return Err(AuthError::TokenRevoked.into());
+            }
+            tx.commit().await.map_err(db)?;
+            a
+        };
+        let businesses = {
             let mut tx = self
                 .pool
                 .begin()
@@ -88,6 +92,18 @@ let businesses = {
                 .collect::<Vec<_>>()
         };
 
-        Ok(MeResponse{user_id,business_id,full_name:a.full_name,business_name:a.business_name,membership_id,auth_version,is_owner:a.owner,all_locations:a.all,allowed_location_ids:a.locations,permissions:a.permissions,businesses})
+        Ok(MeResponse {
+            user_id,
+            business_id,
+            full_name: a.full_name,
+            business_name: a.business_name,
+            membership_id,
+            auth_version,
+            is_owner: a.owner,
+            all_locations: a.all,
+            allowed_location_ids: a.locations,
+            permissions: a.permissions,
+            businesses,
+        })
     }
 }

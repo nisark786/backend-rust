@@ -42,10 +42,13 @@ impl SelectionChallengePersistence for PgSelectionChallengePersistence {
         Ok(())
     }
 
-    async fn resolve_challenge(&self,hash:&str)->Result<Option<ConsumeChallengeOutput>,AppError>{
-let id:Option<Uuid>=sqlx::query_scalar("SELECT user_id FROM selection_challenges WHERE challenge_hash=$1 AND consumed_at IS NULL AND expires_at>now()").bind(hash).fetch_optional(&self.pool).await.map_err(super::access::db)?;
-Ok(id.map(|user_id|ConsumeChallengeOutput{user_id}))
-}
+    async fn resolve_challenge(
+        &self,
+        hash: &str,
+    ) -> Result<Option<ConsumeChallengeOutput>, AppError> {
+        let id:Option<Uuid>=sqlx::query_scalar("SELECT user_id FROM selection_challenges WHERE challenge_hash=$1 AND consumed_at IS NULL AND expires_at>now()").bind(hash).fetch_optional(&self.pool).await.map_err(super::access::db)?;
+        Ok(id.map(|user_id| ConsumeChallengeOutput { user_id }))
+    }
     async fn consume_challenge(
         &self,
         challenge_hash: &str,

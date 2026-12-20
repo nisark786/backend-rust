@@ -60,15 +60,22 @@ impl RefreshTokenLookup for PgRefreshTokenLookup {
             .await
             .map_err(|e| AppError::Database(e.to_string()))?;
 
-use super::access::{db,lock,tenant};
-lock(&mut tx,family_id).await?;
-sqlx::query("SELECT set_config('app.logout_family',$1,true),set_config('app.logout_user',$2,true)").bind(family_id.to_string()).bind(user_id.to_string()).execute(&mut *tx).await.map_err(db)?;
-let businesses:Vec<Uuid>=sqlx::query_scalar("SELECT DISTINCT business_id FROM refresh_sessions WHERE family_id=$1 AND user_id=$2 AND revoked_at IS NULL").bind(family_id).bind(user_id).fetch_all(&mut *tx).await.map_err(db)?;
-for business in businesses {
-tenant(&mut tx,business).await?;
-sqlx::query("UPDATE refresh_sessions SET revoked_at=now() WHERE family_id=$1 AND user_id=$2 AND revoked_at IS NULL").bind(family_id).bind(user_id).execute(&mut *tx).await.map_err(db)?;
-}
-tx.commit()
+        use super::access::{db, lock, tenant};
+        lock(&mut tx, family_id).await?;
+        sqlx::query(
+            "SELECT set_config('app.logout_family',$1,true),set_config('app.logout_user',$2,true)",
+        )
+        .bind(family_id.to_string())
+        .bind(user_id.to_string())
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?;
+        let businesses:Vec<Uuid>=sqlx::query_scalar("SELECT DISTINCT business_id FROM refresh_sessions WHERE family_id=$1 AND user_id=$2 AND revoked_at IS NULL").bind(family_id).bind(user_id).fetch_all(&mut *tx).await.map_err(db)?;
+        for business in businesses {
+            tenant(&mut tx, business).await?;
+            sqlx::query("UPDATE refresh_sessions SET revoked_at=now() WHERE family_id=$1 AND user_id=$2 AND revoked_at IS NULL").bind(family_id).bind(user_id).execute(&mut *tx).await.map_err(db)?;
+        }
+        tx.commit()
             .await
             .map_err(|e| AppError::Database(e.to_string()))?;
 

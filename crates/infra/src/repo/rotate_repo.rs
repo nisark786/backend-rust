@@ -26,8 +26,8 @@ impl RotateRefreshPersistence for PgRotateRefreshPersistence {
             .await
             .map_err(|e| AppError::Database(e.to_string()))?;
 
-        super::access::lock(&mut tx,input.new_family_id).await?;
-// Set tenant context for all RLS-protected queries and inserts
+        super::access::lock(&mut tx, input.new_family_id).await?;
+        // Set tenant context for all RLS-protected queries and inserts
         sqlx::query("SELECT set_config('app.current_business_id', $1, true)")
             .bind(input.business_id.to_string())
             .execute(&mut *tx)
@@ -60,11 +60,11 @@ impl RotateRefreshPersistence for PgRotateRefreshPersistence {
 
         let user_id: Uuid = old_row.get("user_id");
 
-        let deadline:chrono::DateTime<chrono::Utc>=old_row.get("deadline");
-let a=super::access::load(&mut tx,user_id,input.business_id).await?;
-let membership_id=a.id;
-let auth_version=a.version;
-let new_session_id: Uuid = sqlx::query_scalar(
+        let deadline: chrono::DateTime<chrono::Utc> = old_row.get("deadline");
+        let a = super::access::load(&mut tx, user_id, input.business_id).await?;
+        let membership_id = a.id;
+        let auth_version = a.version;
+        let new_session_id: Uuid = sqlx::query_scalar(
             "INSERT INTO refresh_sessions
                (user_id, business_id, family_id, token_hash, expires_at,absolute_deadline)
              VALUES ($1, $2, $3, $4, LEAST($5::timestamptz,$6),$6)
@@ -74,7 +74,8 @@ let new_session_id: Uuid = sqlx::query_scalar(
         .bind(input.business_id)
         .bind(input.new_family_id)
         .bind(&input.new_token_hash)
-        .bind(input.new_expires_at).bind(deadline)
+        .bind(input.new_expires_at)
+        .bind(deadline)
         .fetch_one(&mut *tx)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;

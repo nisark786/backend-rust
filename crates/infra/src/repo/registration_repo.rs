@@ -128,8 +128,8 @@ impl RegisterPersistence for PgRegistrationPersistence {
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
 
-        let a=super::access::load(&mut tx,user_id,business_id).await?;
-tx.commit()
+        let a = super::access::load(&mut tx, user_id, business_id).await?;
+        tx.commit()
             .await
             .map_err(|e| AppError::Database(e.to_string()))?;
 
@@ -137,7 +137,9 @@ tx.commit()
             user_id,
             business_id,
             membership_id,
-            auth_version:a.version,is_owner:a.owner,permissions:a.permissions,
+            auth_version: a.version,
+            is_owner: a.owner,
+            permissions: a.permissions,
             session_id,
         })
     }

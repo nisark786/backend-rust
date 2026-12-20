@@ -16,8 +16,8 @@ use sqlx::PgPool;
 
 #[derive(Clone)]
 pub struct AppState {
-pub settings:SessionSettings,
-pub limits:std::sync::Arc<crate::guard::Limits>,
+    pub settings: SessionSettings,
+    pub limits: std::sync::Arc<crate::guard::Limits>,
     pub pool: PgPool,
     pub jwt_service: JwtService,
     pub user_repo: PgUserRepository,
@@ -36,7 +36,8 @@ pub limits:std::sync::Arc<crate::guard::Limits>,
 impl AppState {
     pub fn new(pool: PgPool, jwt_service: JwtService) -> Self {
         Self {
- settings:SessionSettings::default(),limits:Default::default(),
+            settings: SessionSettings::default(),
+            limits: Default::default(),
             user_repo: PgUserRepository::new(pool.clone()),
             reg_persistence: PgRegistrationPersistence::new(pool.clone()),
             session_persistence: PgCreateSessionPersistence::new(pool.clone()),
@@ -55,20 +56,70 @@ impl AppState {
 }
 
 #[derive(Clone)]
-pub struct SessionSettings{pub access:i64,pub inactivity:i64,pub absolute:i64,pub challenge:i64,pub secure:bool,pub origin:String}
-impl Default for SessionSettings{
-fn default()->Self{ Self{access:900,inactivity:604800,absolute:2592000,challenge:300,secure:false,origin:"http://localhost:3000".into()} }
+pub struct SessionSettings {
+    pub access: i64,
+    pub inactivity: i64,
+    pub absolute: i64,
+    pub challenge: i64,
+    pub secure: bool,
+    pub origin: String,
 }
-impl SessionSettings{
-pub fn from_config(c:&crate::config::Config)->Result<Self,&'static str>{
-let mut s=Self{origin:c.frontend_origin.clone(),secure:match c.app_env.as_str(){"production"|"staging"=>true,"development"|"test"=>false,_=>return Err("invalid APP_ENV")},..Self::default()};
-for (key,slot,max) in [("ACCESS_TOKEN_TTL",&mut s.access,3600),("REFRESH_INACTIVITY_TTL",&mut s.inactivity,7776000),("SESSION_ABSOLUTE_TTL",&mut s.absolute,31536000),("SELECTION_CHALLENGE_TTL",&mut s.challenge,900)]{
-if let Ok(raw)=std::env::var(key){*slot=raw.parse::<i64>().ok().filter(|v|*v>0&&*v<=max).ok_or(key)?;}
+impl Default for SessionSettings {
+    fn default() -> Self {
+        Self {
+            access: 900,
+            inactivity: 604800,
+            absolute: 2592000,
+            challenge: 300,
+            secure: false,
+            origin: "http://localhost:3000".into(),
+        }
+    }
 }
-if s.access>s.inactivity||s.inactivity>s.absolute{return Err("invalid session lifetime ordering")}
-let origin=s.origin.parse::<axum::http::Uri>().map_err(|_|"invalid FRONTEND_ORIGIN")?;
-if !matches!(origin.scheme_str(),Some("http"|"https"))||origin.host().is_none()||origin.query().is_some()||origin.path()!="/"||s.origin.ends_with('/')||s.origin.parse::<axum::http::HeaderValue>().is_err(){return Err("invalid FRONTEND_ORIGIN")}
-if s.secure&&(c.jwt_secret.len()<32||origin.scheme_str()!=Some("https")){return Err("secure environment requires HTTPS origin and 32+ byte JWT secret")}
-Ok(s)
-}
+impl SessionSettings {
+    pub fn from_config(c: &crate::config::Config) -> Result<Self, &'static str> {
+        let mut s = Self {
+            origin: c.frontend_origin.clone(),
+            secure: match c.app_env.as_str() {
+                "production" | "staging" => true,
+                "development" | "test" => false,
+                _ => return Err("invalid APP_ENV"),
+            },
+            ..Self::default()
+        };
+        for (key, slot, max) in [
+            ("ACCESS_TOKEN_TTL", &mut s.access, 3600),
+            ("REFRESH_INACTIVITY_TTL", &mut s.inactivity, 7776000),
+            ("SESSION_ABSOLUTE_TTL", &mut s.absolute, 31536000),
+            ("SELECTION_CHALLENGE_TTL", &mut s.challenge, 900),
+        ] {
+            if let Ok(raw) = std::env::var(key) {
+                *slot = raw
+                    .parse::<i64>()
+                    .ok()
+                    .filter(|v| *v > 0 && *v <= max)
+                    .ok_or(key)?;
+            }
+        }
+        if s.access > s.inactivity || s.inactivity > s.absolute {
+            return Err("invalid session lifetime ordering");
+        }
+        let origin = s
+            .origin
+            .parse::<axum::http::Uri>()
+            .map_err(|_| "invalid FRONTEND_ORIGIN")?;
+        if !matches!(origin.scheme_str(), Some("http" | "https"))
+            || origin.host().is_none()
+            || origin.query().is_some()
+            || origin.path() != "/"
+            || s.origin.ends_with('/')
+            || s.origin.parse::<axum::http::HeaderValue>().is_err()
+        {
+            return Err("invalid FRONTEND_ORIGIN");
+        }
+        if s.secure && (c.jwt_secret.len() < 32 || origin.scheme_str() != Some("https")) {
+            return Err("secure environment requires HTTPS origin and 32+ byte JWT secret");
+        }
+        Ok(s)
+    }
 }

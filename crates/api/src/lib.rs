@@ -4,8 +4,8 @@ pub mod auth_handlers;
 pub mod config;
 pub mod error;
 pub mod extractors;
-pub mod state;
 pub mod guard;
+pub mod state;
 
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -40,5 +40,10 @@ pub fn router(state: AppState) -> Router {
         .route("/auth/refresh", post(auth_handlers::refresh))
         .route("/auth/logout", post(auth_handlers::logout))
         .route("/auth/register", post(auth_handlers::register))
-        .layer(axum::extract::DefaultBodyLimit::max(16384)).layer(axum::middleware::from_fn_with_state(state.clone(),guard::protect)).with_state(state)
+        .layer(axum::extract::DefaultBodyLimit::max(16384))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            guard::protect,
+        ))
+        .with_state(state)
 }

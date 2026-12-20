@@ -1,6 +1,6 @@
 //! HTTP handlers for authentication endpoints.
 
-use app::auth::{AuthService, RefreshTokenLookup,RefreshTokenService};
+use app::auth::{AuthService, RefreshTokenLookup, RefreshTokenService};
 use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -110,11 +110,14 @@ fn build_auth_service(
         auth_event_logger: state.auth_event_logger.clone(),
         selection_challenge_persistence: state.selection_challenge.clone(),
         switch_persistence: state.switch_persistence.clone(),
-        access_ttl:chrono::Duration::seconds(state.settings.access),absolute_ttl:chrono::Duration::seconds(state.settings.absolute),challenge_ttl:chrono::Duration::seconds(state.settings.challenge),refresh_token_ttl:chrono::Duration::seconds(state.settings.inactivity),
+        access_ttl: chrono::Duration::seconds(state.settings.access),
+        absolute_ttl: chrono::Duration::seconds(state.settings.absolute),
+        challenge_ttl: chrono::Duration::seconds(state.settings.challenge),
+        refresh_token_ttl: chrono::Duration::seconds(state.settings.inactivity),
     }
 }
 
-fn build_access_cookie(state:&AppState,token: &str) -> Cookie<'static> {
+fn build_access_cookie(state: &AppState, token: &str) -> Cookie<'static> {
     let mut builder = Cookie::build(("access_token", token.to_string()))
         .http_only(true)
         .same_site(SameSite::Strict)
@@ -126,7 +129,7 @@ fn build_access_cookie(state:&AppState,token: &str) -> Cookie<'static> {
     builder.build()
 }
 
-fn build_refresh_cookie(state:&AppState,token: &str) -> Cookie<'static> {
+fn build_refresh_cookie(state: &AppState, token: &str) -> Cookie<'static> {
     let mut builder = Cookie::build(("refresh_token", token.to_string()))
         .http_only(true)
         .same_site(SameSite::Strict)
@@ -138,7 +141,7 @@ fn build_refresh_cookie(state:&AppState,token: &str) -> Cookie<'static> {
     builder.build()
 }
 
-fn build_expired_cookie(state:&AppState,name: &str, path: &str) -> Cookie<'static> {
+fn build_expired_cookie(state: &AppState, name: &str, path: &str) -> Cookie<'static> {
     let mut builder = Cookie::build((name.to_string(), String::new()))
         .http_only(true)
         .same_site(SameSite::Strict)
@@ -159,7 +162,7 @@ pub async fn login(
     jar: CookieJar,
     Json(body): Json<LoginBody>,
 ) -> Result<Response, ApiError> {
-    let phone=phone_input(&body.phone_number,&body.password)?;
+    let phone = phone_input(&body.phone_number, &body.password)?;
 
     let auth_service = build_auth_service(&state);
 
@@ -178,8 +181,8 @@ pub async fn login(
             tokens,
         } => {
             let jar = jar
-                .add(build_access_cookie(&state,&tokens.access_token))
-                .add(build_refresh_cookie(&state,&tokens.refresh_token));
+                .add(build_access_cookie(&state, &tokens.access_token))
+                .add(build_refresh_cookie(&state, &tokens.refresh_token));
             Ok((
                 jar,
                 Json(LoginResponseBody::Authenticated {
@@ -231,8 +234,8 @@ pub async fn select_business(
             tokens,
         } => {
             let jar = jar
-                .add(build_access_cookie(&state,&tokens.access_token))
-                .add(build_refresh_cookie(&state,&tokens.refresh_token));
+                .add(build_access_cookie(&state, &tokens.access_token))
+                .add(build_refresh_cookie(&state, &tokens.refresh_token));
             Ok((
                 jar,
                 Json(LoginResponseBody::Authenticated {
@@ -266,14 +269,38 @@ pub async fn switch_business(
         domain::auth::AuthError::InvalidCredentials,
     ))?;
 
-    let hash=state.refresh_token_service.hash(refresh_token.value());
-let current=state.refresh_lookup.find_by_hash(&hash).await?.ok_or(app::error::AppError::Auth(domain::auth::AuthError::TokenRevoked))?;
-if current.id!=ctx.session_id || current.user_id!=ctx.me.user_id || current.business_id!=ctx.me.business_id || current.revoked_at.is_some() || current.expires_at<=chrono::Utc::now(){return Err(ApiError(app::error::AppError::Auth(domain::auth::AuthError::TokenRevoked)))}
-if body.business_id==ctx.me.business_id {
-return Ok(Json(LoginResponseBody::Authenticated{user_id:ctx.me.user_id,full_name:ctx.me.full_name,business_id:ctx.me.business_id,business_name:ctx.me.business_name,permissions:ctx.me.permissions}).into_response())
-}
-let auth_service=build_auth_service(&state);
-let result=auth_service.switch_business(refresh_token.value(), body.business_id)
+    let hash = state.refresh_token_service.hash(refresh_token.value());
+    let current =
+        state
+            .refresh_lookup
+            .find_by_hash(&hash)
+            .await?
+            .ok_or(app::error::AppError::Auth(
+                domain::auth::AuthError::TokenRevoked,
+            ))?;
+    if current.id != ctx.session_id
+        || current.user_id != ctx.me.user_id
+        || current.business_id != ctx.me.business_id
+        || current.revoked_at.is_some()
+        || current.expires_at <= chrono::Utc::now()
+    {
+        return Err(ApiError(app::error::AppError::Auth(
+            domain::auth::AuthError::TokenRevoked,
+        )));
+    }
+    if body.business_id == ctx.me.business_id {
+        return Ok(Json(LoginResponseBody::Authenticated {
+            user_id: ctx.me.user_id,
+            full_name: ctx.me.full_name,
+            business_id: ctx.me.business_id,
+            business_name: ctx.me.business_name,
+            permissions: ctx.me.permissions,
+        })
+        .into_response());
+    }
+    let auth_service = build_auth_service(&state);
+    let result = auth_service
+        .switch_business(refresh_token.value(), body.business_id)
         .await
         .map_err(ApiError::from)?;
 
@@ -288,8 +315,8 @@ let result=auth_service.switch_business(refresh_token.value(), body.business_id)
             tokens,
         } => {
             let jar = jar
-                .add(build_access_cookie(&state,&tokens.access_token))
-                .add(build_refresh_cookie(&state,&tokens.refresh_token));
+                .add(build_access_cookie(&state, &tokens.access_token))
+                .add(build_refresh_cookie(&state, &tokens.refresh_token));
             Ok((
                 jar,
                 Json(LoginResponseBody::Authenticated {
@@ -328,8 +355,8 @@ pub async fn refresh(
         .map_err(ApiError::from)?;
 
     let jar = jar
-        .add(build_access_cookie(&state,&result.tokens.access_token))
-        .add(build_refresh_cookie(&state,&result.tokens.refresh_token));
+        .add(build_access_cookie(&state, &result.tokens.access_token))
+        .add(build_refresh_cookie(&state, &result.tokens.refresh_token));
 
     Ok((jar, Json(RefreshResponseBody { refreshed: true })))
 }
@@ -351,8 +378,8 @@ pub async fn logout(
     }
 
     let jar = jar
-        .add(build_expired_cookie(&state,"access_token", "/"))
-        .add(build_expired_cookie(&state,"refresh_token", "/auth"));
+        .add(build_expired_cookie(&state, "access_token", "/"))
+        .add(build_expired_cookie(&state, "refresh_token", "/auth"));
 
     Ok((jar, Json(LogoutResponseBody { logged_out: true })))
 }
@@ -361,7 +388,8 @@ pub async fn logout(
 // Handler: GET /auth/me
 // ---------------------------------------------------------------------------
 
-pub async fn me(ctx:AuthContext)->Result<Json<MeResponse>,ApiError>{Ok(Json(ctx.me))
+pub async fn me(ctx: AuthContext) -> Result<Json<MeResponse>, ApiError> {
+    Ok(Json(ctx.me))
 }
 
 // ---------------------------------------------------------------------------
@@ -390,14 +418,18 @@ pub async fn register(
     jar: CookieJar,
     Json(body): Json<RegisterBody>,
 ) -> Result<Response, ApiError> {
-    let phone=phone_input(&body.phone_number,&body.password)?;
+    let phone = phone_input(&body.phone_number, &body.password)?;
 
-let full=body.full_name.trim();let business=body.business_name.trim();
-for (field,value,max) in [("full_name",full,100),("business_name",business,150)]{
-if !(2..=max).contains(&value.chars().count())||value.chars().any(char::is_control){return Err(crate::error::field(field,"Enter a valid name."))}
-}
-let auth_service=build_auth_service(&state);
-let result=auth_service.register(&phone, &body.password, full,business)
+    let full = body.full_name.trim();
+    let business = body.business_name.trim();
+    for (field, value, max) in [("full_name", full, 100), ("business_name", business, 150)] {
+        if !(2..=max).contains(&value.chars().count()) || value.chars().any(char::is_control) {
+            return Err(crate::error::field(field, "Enter a valid name."));
+        }
+    }
+    let auth_service = build_auth_service(&state);
+    let result = auth_service
+        .register(&phone, &body.password, full, business)
         .await
         .map_err(ApiError::from)?;
 
@@ -411,8 +443,8 @@ let result=auth_service.register(&phone, &body.password, full,business)
             tokens,
         } => {
             let jar = jar
-                .add(build_access_cookie(&state,&tokens.access_token))
-                .add(build_refresh_cookie(&state,&tokens.refresh_token));
+                .add(build_access_cookie(&state, &tokens.access_token))
+                .add(build_refresh_cookie(&state, &tokens.refresh_token));
             Ok((
                 jar,
                 Json(LoginResponseBody::Authenticated {
@@ -432,7 +464,19 @@ let result=auth_service.register(&phone, &body.password, full,business)
     }
 }
 
-fn phone_input(raw:&str,password:&str)->Result<PhoneNumber,ApiError>{
-if password.is_empty()||password.chars().count()>256{return Err(crate::error::field("password","Enter a password of up to 256 characters."))}
-PhoneNumber::parse(raw).ok().filter(|p|p.as_str().strip_prefix("+91").is_some_and(|digits|digits.len()==10&&matches!(digits.as_bytes()[0],b'6'..=b'9'))).ok_or_else(||crate::error::field("phone_number","Enter a valid Indian mobile number."))
+fn phone_input(raw: &str, password: &str) -> Result<PhoneNumber, ApiError> {
+    if password.is_empty() || password.chars().count() > 256 {
+        return Err(crate::error::field(
+            "password",
+            "Enter a password of up to 256 characters.",
+        ));
+    }
+    PhoneNumber::parse(raw)
+        .ok()
+        .filter(|p| {
+            p.as_str().strip_prefix("+91").is_some_and(|digits| {
+                digits.len() == 10 && matches!(digits.as_bytes()[0], b'6'..=b'9')
+            })
+        })
+        .ok_or_else(|| crate::error::field("phone_number", "Enter a valid Indian mobile number."))
 }

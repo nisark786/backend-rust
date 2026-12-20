@@ -33,12 +33,14 @@ impl CreateSessionPersistence for PgCreateSessionPersistence {
             .await
             .map_err(|e| AppError::Database(e.to_string()))?;
 
-        if let Some(hash)=input.challenge {
-let claimed=sqlx::query("UPDATE selection_challenges SET consumed_at=now() WHERE challenge_hash=$1 AND user_id=$2 AND consumed_at IS NULL AND expires_at>clock_timestamp()").bind(hash).bind(input.user_id).execute(&mut *tx).await.map_err(super::access::db)?;
-if claimed.rows_affected()!=1{return Err(AuthError::ChallengeInvalid.into())}
-}
-let a=super::access::load(&mut tx,input.user_id,input.business_id).await?;
-let session_id: Uuid = sqlx::query_scalar(
+        if let Some(hash) = input.challenge {
+            let claimed=sqlx::query("UPDATE selection_challenges SET consumed_at=now() WHERE challenge_hash=$1 AND user_id=$2 AND consumed_at IS NULL AND expires_at>clock_timestamp()").bind(hash).bind(input.user_id).execute(&mut *tx).await.map_err(super::access::db)?;
+            if claimed.rows_affected() != 1 {
+                return Err(AuthError::ChallengeInvalid.into());
+            }
+        }
+        let a = super::access::load(&mut tx, input.user_id, input.business_id).await?;
+        let session_id: Uuid = sqlx::query_scalar(
             "INSERT INTO refresh_sessions
                (user_id, business_id, family_id, token_hash, expires_at,absolute_deadline)
              VALUES ($1, $2, $3, $4, LEAST($5::timestamptz,$6),$6)
@@ -48,7 +50,8 @@ let session_id: Uuid = sqlx::query_scalar(
         .bind(input.business_id)
         .bind(input.family_id)
         .bind(&input.token_hash)
-        .bind(input.expires_at).bind(input.deadline)
+        .bind(input.expires_at)
+        .bind(input.deadline)
         .fetch_one(&mut *tx)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
@@ -67,6 +70,13 @@ let session_id: Uuid = sqlx::query_scalar(
             .await
             .map_err(|e| AppError::Database(e.to_string()))?;
 
-        Ok(SessionOutput{membership_id:a.id,auth_version:a.version,is_owner:a.owner,all_locations:a.all,permissions:a.permissions,session_id})
+        Ok(SessionOutput {
+            membership_id: a.id,
+            auth_version: a.version,
+            is_owner: a.owner,
+            all_locations: a.all,
+            permissions: a.permissions,
+            session_id,
+        })
     }
 }

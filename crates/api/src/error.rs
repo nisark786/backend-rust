@@ -36,8 +36,12 @@ impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let (status, code, message) = match &self.0 {
             AppError::Auth(auth_err) => match auth_err {
-                AuthError::Field(_,message)=>(StatusCode::UNPROCESSABLE_ENTITY,"VALIDATION_ERROR",*message),
-AuthError::InvalidCredentials => (
+                AuthError::Field(_, message) => (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "VALIDATION_ERROR",
+                    *message,
+                ),
+                AuthError::InvalidCredentials => (
                     StatusCode::UNAUTHORIZED,
                     "INVALID_CREDENTIALS",
                     "Invalid phone number or password.",
@@ -118,7 +122,21 @@ AuthError::InvalidCredentials => (
                     code,
                     message: message.to_string(),
                     request_id: crate::guard::request_id(),
-                    fields:match self.0{AppError::Auth(AuthError::Field(key,_))=>Some(HashMap::from([(key.into(),vec![message.into()])])), AppError::Auth(AuthError::PhoneAlreadyRegistered)=>Some(HashMap::from([("phone_number".into(),vec![message.into()])])),AppError::Auth(AuthError::WeakPassword)=>Some(HashMap::from([("password".into(),vec![message.into()])])),_=>None},
+                    fields: match self.0 {
+                        AppError::Auth(AuthError::Field(key, _)) => {
+                            Some(HashMap::from([(key.into(), vec![message.into()])]))
+                        }
+                        AppError::Auth(AuthError::PhoneAlreadyRegistered) => {
+                            Some(HashMap::from([(
+                                "phone_number".into(),
+                                vec![message.into()],
+                            )]))
+                        }
+                        AppError::Auth(AuthError::WeakPassword) => {
+                            Some(HashMap::from([("password".into(), vec![message.into()])]))
+                        }
+                        _ => None,
+                    },
                 },
             }),
         )
@@ -126,4 +144,6 @@ AuthError::InvalidCredentials => (
     }
 }
 
-pub fn field(key:&'static str,message:&'static str)->ApiError{ApiError(AppError::Auth(AuthError::Field(key,message)))}
+pub fn field(key: &'static str, message: &'static str) -> ApiError {
+    ApiError(AppError::Auth(AuthError::Field(key, message)))
+}

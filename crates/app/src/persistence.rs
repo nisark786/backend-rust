@@ -78,7 +78,10 @@ pub trait SelectionChallengePersistence: Send + Sync {
     ) -> impl Future<Output = Result<(), AppError>> + Send;
 
     /// Resolve identity only. Session creation must atomically claim the challenge.
-    fn resolve_challenge(&self,hash:&str)->impl Future<Output=Result<Option<ConsumeChallengeOutput>,AppError>>+Send;
+    fn resolve_challenge(
+        &self,
+        hash: &str,
+    ) -> impl Future<Output = Result<Option<ConsumeChallengeOutput>, AppError>> + Send;
     /// Atomically marks the challenge consumed via UPDATE CTE.
     /// Returns `None` if the challenge is expired, already consumed, or not found.
     fn consume_challenge(

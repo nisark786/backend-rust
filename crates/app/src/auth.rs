@@ -73,7 +73,7 @@ pub trait MeRepository: Send + Sync {
         user_id: Uuid,
         business_id: Uuid,
         membership_id: Uuid,
-        session_id:Uuid,
+        session_id: Uuid,
         auth_version: i32,
     ) -> impl Future<Output = Result<domain::auth::MeResponse, AppError>> + Send;
 }
@@ -126,8 +126,10 @@ where
     pub auth_event_logger: AEL,
     pub selection_challenge_persistence: SCP,
     pub switch_persistence: SWB,
-    pub access_ttl:chrono::Duration,pub absolute_ttl:chrono::Duration,pub challenge_ttl:chrono::Duration,
-pub refresh_token_ttl: chrono::Duration,
+    pub access_ttl: chrono::Duration,
+    pub absolute_ttl: chrono::Duration,
+    pub challenge_ttl: chrono::Duration,
+    pub refresh_token_ttl: chrono::Duration,
 }
 
 impl<U, REG, CS, ROT, REV, PH, TS, RTS, AEL, SCP, SWB>
@@ -162,8 +164,10 @@ where
             .await?
             .ok_or(AuthError::InvalidCredentials)?;
 
-        let hasher=self.password_hasher.clone();let secret=password.to_owned();let encoded=user.password_hash.clone();
-if !password_work(move ||hasher.verify(&secret,&encoded)).await? {
+        let hasher = self.password_hasher.clone();
+        let secret = password.to_owned();
+        let encoded = user.password_hash.clone();
+        if !password_work(move || hasher.verify(&secret, &encoded)).await? {
             return Err(AuthError::InvalidCredentials.into());
         }
 
@@ -180,7 +184,7 @@ if !password_work(move ||hasher.verify(&secret,&encoded)).await? {
         if businesses.len() == 1 {
             let biz = &businesses[0];
             let result = self
-                .create_authenticated_session(user.id, biz.id, &user.full_name, &biz.name,None)
+                .create_authenticated_session(user.id, biz.id, &user.full_name, &biz.name, None)
                 .await?;
 
             let _ = self
@@ -221,7 +225,7 @@ if !password_work(move ||hasher.verify(&secret,&encoded)).await? {
 
         Ok(LoginResult::BusinessSelectionRequired {
             challenge_token: raw_challenge,
-            expires_in:self.challenge_ttl.num_seconds() as u32,
+            expires_in: self.challenge_ttl.num_seconds() as u32,
             businesses,
         })
     }
@@ -250,8 +254,10 @@ if !password_work(move ||hasher.verify(&secret,&encoded)).await? {
                 AppError::Internal("user not found during challenge selection".into())
             })?;
 
-        if !user.is_active{return Err(AuthError::InactiveUser.into())}
-let business = self
+        if !user.is_active {
+            return Err(AuthError::InactiveUser.into());
+        }
+        let business = self
             .users
             .find_business(business_id)
             .await?
@@ -263,7 +269,11 @@ let business = self
 
         let result = self
             .create_authenticated_session(
-                consumed.user_id,business_id,&user.full_name,&business.name,Some(challenge_hash),
+                consumed.user_id,
+                business_id,
+                &user.full_name,
+                &business.name,
+                Some(challenge_hash),
             )
             .await?;
 
@@ -334,7 +344,8 @@ let business = self
             })
             .await?;
 
-        let claims = AuthClaims {session_id:rotate_out.new_session_id,
+        let claims = AuthClaims {
+            session_id: rotate_out.new_session_id,
             sub: session.user_id,
             business_id: session.business_id,
             membership_id: rotate_out.membership_id,
@@ -378,8 +389,9 @@ let business = self
             return Err(AuthError::WeakPassword.into());
         }
 
-        let hasher=self.password_hasher.clone();let secret=password.to_owned();
-let password_hash=password_work(move ||hasher.hash(&secret)).await?;
+        let hasher = self.password_hasher.clone();
+        let secret = password.to_owned();
+        let password_hash = password_work(move || hasher.hash(&secret)).await?;
 
         let now = Utc::now();
         let raw_refresh = self.refresh_token_service.generate();
@@ -388,7 +400,8 @@ let password_hash=password_work(move ||hasher.hash(&secret)).await?;
 
         let reg_out = self
             .reg_persistence
-            .create_registration(RegistrationInput {deadline:now+self.absolute_ttl,
+            .create_registration(RegistrationInput {
+                deadline: now + self.absolute_ttl,
                 phone_number: phone_number.as_str().to_string(),
                 password_hash,
                 full_name: full_name.to_string(),
@@ -399,7 +412,8 @@ let password_hash=password_work(move ||hasher.hash(&secret)).await?;
             })
             .await?;
 
-        let claims = AuthClaims {session_id:reg_out.session_id,
+        let claims = AuthClaims {
+            session_id: reg_out.session_id,
             sub: reg_out.user_id,
             business_id: reg_out.business_id,
             membership_id: reg_out.membership_id,
@@ -485,7 +499,8 @@ let password_hash=password_work(move ||hasher.hash(&secret)).await?;
 
         let switch_out = self
             .switch_persistence
-            .switch_business(SwitchInput {old_session_id:session.id,
+            .switch_business(SwitchInput {
+                old_session_id: session.id,
                 user_id: session.user_id,
                 old_business_id: session.business_id,
                 old_family_id: session.family_id,
@@ -496,7 +511,8 @@ let password_hash=password_work(move ||hasher.hash(&secret)).await?;
             })
             .await?;
 
-        let claims = AuthClaims {session_id:switch_out.new_session_id,
+        let claims = AuthClaims {
+            session_id: switch_out.new_session_id,
             sub: session.user_id,
             business_id: target_business_id,
             membership_id: switch_out.membership_id,
@@ -522,7 +538,8 @@ let password_hash=password_work(move ||hasher.hash(&secret)).await?;
         Ok(LoginResult::Authenticated {
             user_id: session.user_id,
             business_id: target_business_id,
-            full_name:switch_out.full_name,business_name:switch_out.business_name,
+            full_name: switch_out.full_name,
+            business_name: switch_out.business_name,
             permissions: switch_out.permissions,
             tokens: TokenPair {
                 access_token,
@@ -540,7 +557,8 @@ let password_hash=password_work(move ||hasher.hash(&secret)).await?;
         user_id: Uuid,
         business_id: Uuid,
         full_name: &str,
-        business_name: &str, challenge:Option<String>,
+        business_name: &str,
+        challenge: Option<String>,
     ) -> Result<LoginResult, AppError> {
         let now = Utc::now();
         let raw_refresh = self.refresh_token_service.generate();
@@ -549,7 +567,9 @@ let password_hash=password_work(move ||hasher.hash(&secret)).await?;
 
         let session_out = self
             .session_persistence
-            .create_session(SessionInput {challenge,deadline:now+self.absolute_ttl,
+            .create_session(SessionInput {
+                challenge,
+                deadline: now + self.absolute_ttl,
                 user_id,
                 business_id,
                 token_hash,
@@ -558,7 +578,8 @@ let password_hash=password_work(move ||hasher.hash(&secret)).await?;
             })
             .await?;
 
-        let claims = AuthClaims {session_id:session_out.session_id,
+        let claims = AuthClaims {
+            session_id: session_out.session_id,
             sub: user_id,
             business_id,
             membership_id: session_out.membership_id,
@@ -583,8 +604,18 @@ let password_hash=password_work(move ||hasher.hash(&secret)).await?;
 }
 
 // Hold admission through completion even if the HTTP request is cancelled.
-async fn password_work<T: Send+'static>(job:impl FnOnce()->Result<T,AppError>+Send+'static)->Result<T,AppError>{
-static CAP:tokio::sync::Semaphore=tokio::sync::Semaphore::const_new(4);
-let permit=CAP.acquire().await.map_err(|_|AppError::Internal("password queue closed".into()))?;
-tokio::task::spawn_blocking(move||{let _permit=permit; job()}).await.map_err(|_|AppError::Internal("password worker failed".into()))?
+async fn password_work<T: Send + 'static>(
+    job: impl FnOnce() -> Result<T, AppError> + Send + 'static,
+) -> Result<T, AppError> {
+    static CAP: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+    let permit = CAP
+        .acquire()
+        .await
+        .map_err(|_| AppError::Internal("password queue closed".into()))?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        job()
+    })
+    .await
+    .map_err(|_| AppError::Internal("password worker failed".into()))?
 }
