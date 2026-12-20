@@ -26,7 +26,7 @@ impl RefreshTokenLookup for PgRefreshTokenLookup {
         let row = sqlx::query(
             "SELECT id, user_id, business_id, family_id, token_hash,
                     expires_at, revoked_at, replaced_by_id
-             FROM resolve_refresh_session($1)",
+             FROM public.resolve_refresh_session($1)",
         )
         .bind(token_hash)
         .fetch_optional(&self.pool)

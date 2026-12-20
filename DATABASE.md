@@ -1,161 +1,63 @@
-# Database Architecture
+# Database setup and verification
 
-## Roles
+Use a dedicated PostgreSQL database. The runtime login must never own the schema or inherit a privileged role. Configure passwords or external authentication in your environment. Keep credentials out of Git.
 
-| Role | Login | BYPASSRLS | Purpose |
-|------|-------|-----------|---------|
-| `tracestack_owner` | No | No | Owns all schema objects |
-| `tracestack_migrator` | Yes | No | Applies migrations; member of owner + auth_fn + app |
-| `tracestack_app` | Yes | No | Runtime application role; subject to all RLS policies |
-| `tracestack_auth_fn` | No | No | Owns SECURITY DEFINER functions; never granted to `tracestack_app` |
+## Install or upgrade
 
-`tracestack_migrator` is a member of `tracestack_auth_fn` to allow
-`ALTER FUNCTION ... OWNER TO tracestack_auth_fn` in migrations.
-`tracestack_app` is NOT a member of `tracestack_auth_fn` — it cannot
-gain the function owner's elevated privileges.
+Back up the database and pause application traffic during migration. Run these steps against the same database. Use an administrator for provisioning and the separate migrator login for SQLx. Use SQLx CLI 0.8 with PostgreSQL support.
 
-## Row-Level Security Model
+1. Run `psql -X -v ON_ERROR_STOP=1 "$ADMIN_URL" -f db/provision.sql`. This creates missing roles and pgcrypto, adopts known application tables, and restricts public schema creation. Review existing ownership first. This script assumes a dedicated database.
+2. Configure the login credentials for newly created roles through your deployment tooling.
+3. Run `DATABASE_URL="$MIGRATOR_URL" sqlx migrate run` from the repository root. Keep migrations 0001–0003 unchanged. Complete through 0004 before starting the new binary.
+4. Always run `psql -X -v ON_ERROR_STOP=1 "$ADMIN_URL" -f db/finish_provision.sql`, including on failure. This removes temporary schema creation permission used when 0003 transfers the resolver function. Re-run provisioning before retrying an incomplete installation.
+5. Verify `DATABASE_URL="$MIGRATOR_URL" sqlx migrate info` and check ownership and grants before restoring service with `DATABASE_URL` set to the application login. A connectivity probe alone cannot verify schema compatibility.
 
-All tables in the public schema use `FORCE ROW LEVEL SECURITY`. This applies
-even to the table owner. `tracestack_app` never has BYPASSRLS.
+Migration 0004 restores column grants required for session creation, rotation, and revocation. It leaves existing data, including historical global audit records, in place. Tenant audit policies exclude rows without a business ID. If migration fails, keep traffic paused, inspect the migration state, correct the cause and retry. Restore a verified backup with its matching application version if rollback is necessary.
 
-### GUC Context Variables
+## Access boundaries
 
-Two PostgreSQL session-local variables drive all RLS policies:
+| Role | Responsibility |
+|---|---|
+| tracestack_owner | Non-login owner of application tables and SQLx history |
+| tracestack_migrator | Schema changes and controlled maintenance. Member of owner and function owner |
+| tracestack_auth_fn | Non-login owner of the session resolver. Has a dedicated refresh read policy |
+| tracestack_app | Restricted runtime login. No privileged memberships or schema creation |
 
-| Variable | Type | Set by |
-|----------|------|--------|
-| `app.current_business_id` | TEXT (UUID string) | Infra repos, per transaction |
-| `app.current_user_id` | TEXT (UUID string) | Infra repos, per transaction |
+| Object | Runtime access |
+|---|---|
+| users, businesses | Global lookup and registration via SELECT and INSERT |
+| permissions | Read only |
+| business_memberships | Tenant reads and writes. Discovery reads require the user context and no active business context |
+| roles, locations and permission mappings | Tenant policies and operation-specific grants from 0002 |
+| refresh_sessions | Tenant INSERT, selected columns for reads and UPDATE of revocation and replacement fields only |
+| public.resolve_refresh_session(text) | Resolve one submitted hash before selecting a tenant |
+| selection_challenges | SELECT, INSERT and UPDATE. No runtime DELETE |
+| auth_events | INSERT only |
+| audit_logs | Tenant SELECT and INSERT. No changes to existing history |
+| _sqlx_migrations | No runtime access |
 
-Both must be set via `set_config('<var>', '<value>', true)` with `is_local = true`
-(third argument `true`) so they are scoped to the current transaction and are
-automatically cleared on commit or rollback.
+Business discovery sets transaction-local `app.current_user_id` after authenticating the user. Tenant operations set `app.current_business_id` after validating the applicable identity and membership. The backend is trusted to supply these settings. PostgreSQL filters rows based on them. They are not independent identity credentials. Keep all dependent statements on the same transaction and connection. Session restoration uses separate transactions for tenant details and discovery.
 
-### Two-Phase Context Model
+The resolver runs with a fixed search path and a schema-qualified table. Direct token hash reads remain unavailable to the app. A session lookup alone does not validate activity, expiry or authorization.
 
-The application enforces strict context phase separation:
-
-**Tenant phase** — `app.current_business_id` set, `app.current_user_id` NOT set:
-- `tenant_isolation` policy on `business_memberships` fires
-- `refresh_tenant_select` policy on `refresh_sessions` fires
-- Used in: membership check, permissions query, session rotation, session creation
-
-**User phase** — `app.current_user_id` set, `app.current_business_id` NOT set:
-- `user_businesses_select` policy on `business_memberships` fires
-- Used in: listing a user's available businesses (`me` endpoint, Transaction 2)
-
-Setting both variables simultaneously is a policy violation and must not occur.
-The `user_businesses_select` policy explicitly enforces this:
-```sql
-USING (
-    user_id = nullif(current_setting('app.current_user_id', true), '')::uuid
-    AND nullif(current_setting('app.current_business_id', true), '') IS NULL
-)
-```
-
-## Table Policies
-
-### `business_memberships`
-
-| Policy | Command | Role | Condition |
-|--------|---------|------|-----------|
-| `tenant_isolation` | SELECT | `tracestack_app` | `business_id = current_business_id GUC` |
-| `tenant_insert` | INSERT | `tracestack_app` | `business_id = current_business_id GUC` (WITH CHECK) |
-| `user_businesses_select` | SELECT | `tracestack_app` | `user_id = current_user_id GUC` AND no business context |
-
-### `refresh_sessions`
-
-| Policy | Command | Role | Condition |
-|--------|---------|------|-----------|
-| `refresh_fn_lookup` | SELECT | `tracestack_auth_fn` | `true` (all rows) |
-| `refresh_tenant_select` | SELECT | `tracestack_app` | `business_id = current_business_id GUC` |
-| `refresh_insert` | INSERT | `tracestack_app` | `business_id = current_business_id GUC` (WITH CHECK) |
-| `refresh_update` | UPDATE | `tracestack_app` | `business_id = current_business_id GUC` |
-
-`tracestack_app` does NOT have an unrestricted SELECT on `refresh_sessions`.
-Lookup by token hash is performed via the `resolve_refresh_session(TEXT)` function.
-
-### `auth_events`
-
-| Privilege | Role |
-|-----------|------|
-| INSERT | `tracestack_app` |
-| SELECT | Revoked from `tracestack_app` |
-
-Auth events are append-only for the runtime role.
-
-### `businesses`
-
-| Privilege | Role |
-|-----------|------|
-| SELECT | `tracestack_app` |
-| INSERT | `tracestack_app` |
-| UPDATE | Revoked from `tracestack_app` (migration 0003) |
-
-## SECURITY DEFINER Function: `resolve_refresh_session`
+Schedule this cleanup under the maintenance identity (migrator) outside login requests. Expiration is enforced during challenge consumption.
 
 ```sql
-CREATE OR REPLACE FUNCTION public.resolve_refresh_session(p_hash TEXT)
-RETURNS TABLE (
-    id UUID, user_id UUID, business_id UUID, family_id UUID,
-    token_hash TEXT, expires_at TIMESTAMPTZ, revoked_at TIMESTAMPTZ,
-    replaced_by_id UUID
-)
-SECURITY DEFINER
-SET search_path = public, pg_catalog
-LANGUAGE sql STABLE;
-ALTER FUNCTION public.resolve_refresh_session(TEXT) OWNER TO tracestack_auth_fn;
-REVOKE EXECUTE ON FUNCTION public.resolve_refresh_session(TEXT) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION public.resolve_refresh_session(TEXT) TO tracestack_app;
-```
-
-The function executes as `tracestack_auth_fn` (via SECURITY DEFINER), which
-has the `refresh_fn_lookup` policy granting unrestricted SELECT on
-`refresh_sessions`. `tracestack_app` calls the function with EXECUTE privilege
-but cannot issue a direct unrestricted SELECT on the table.
-
-`search_path` is pinned to `public, pg_catalog` to prevent search_path injection.
-
-## `selection_challenges` Cleanup
-
-The `issue_challenge()` repository method does NOT delete expired challenges.
-`tracestack_app` does not and must not have DELETE on `selection_challenges`.
-
-Expired challenges must be purged by a maintenance job running as
-`tracestack_migrator`:
-
-```sql
--- Run as tracestack_migrator (cron / scheduled maintenance)
-DELETE FROM selection_challenges
+DELETE FROM public.selection_challenges
 WHERE expires_at < now() - interval '1 hour';
 ```
 
-## Migrations
+## Disposable verification
 
-Migrations are applied by `tracestack_migrator` using SQLx's built-in migrator.
-The runtime role `tracestack_app` has no access to `_sqlx_migrations`.
+Run `bash db/check-foundation.sh` with Docker, OpenSSL, Bash, Rust and SQLx CLI installed. It creates a temporary PostgreSQL 17 container on loopback, tests a fresh database and a seeded upgrade from 0002, and removes the container on exit. It does not use your development database.
 
-| File | Description |
-|------|-------------|
-| `0001_auth_and_rbac.sql` | Schema: users, businesses, memberships, roles, permissions, audit_logs, refresh_sessions |
-| `0002_rls_and_access_control.sql` | RLS policies and initial grants |
-| `0003_foundation_database_corrections.sql` | SECURITY DEFINER function, restricted refresh reads, permission corrections |
+The runner sets `DATABASE_URL_TEST` for fixtures and `DATABASE_URL_TEST_APP` for a separate runtime connection pool, both targeting the same disposable database ending in `_test`. It installs a test-only audit failure constraint for a single opted-in connection. Never install this constraint in application environments. The integration target deliberately fails when configuration is missing.
 
-## Integration Tests
-
-Located at `crates/infra/tests/integration.rs`.
-
-Gated behind the `postgres-integration-tests` Cargo feature. Tests will
-**fail** (not silently pass) when `DATABASE_URL_TEST` is unset.
-
-```powershell
-# From backend/
-$env:DATABASE_URL_TEST = "postgres://postgres:pass@localhost/tracestack_test"
-cargo test -p infra --features postgres-integration-tests -- --test-threads=4
+```bash
+cargo test --locked --workspace
+bash db/check-foundation.sh
+cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+cargo fmt --all -- --check
 ```
 
-Prerequisites:
-- Migrations 0001, 0002, and 0003 applied to `tracestack_test`
-- All four roles created (`db/provision.sql`)
-- `DATABASE_URL_TEST` points to a **superuser** connection (needed for seeding RLS-protected tables)
+The default test command excludes the feature-gated database target. The script enables it explicitly. Tests exercise SQL policies and Rust persistence implementations. HTTP and browser workflows require separate verification.

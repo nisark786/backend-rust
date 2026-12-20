@@ -66,8 +66,7 @@ pub trait UserRepository: Send + Sync {
 
 /// Full session context query for `GET /auth/me`.
 ///
-/// Sets both `app.current_business_id` (for membership/policy queries) and
-/// `app.current_user_id` (for the businesses list) in a single transaction.
+/// Uses separate transactions for tenant access and membership discovery.
 pub trait MeRepository: Send + Sync {
     fn get_me(
         &self,
@@ -79,7 +78,7 @@ pub trait MeRepository: Send + Sync {
 }
 
 /// Refresh token lookups and family revocation.
-/// `find_by_hash` uses the permissive `refresh_read` SELECT policy (no context).
+/// `find_by_hash` uses the restricted session resolver before tenant selection.
 /// `revoke_family` requires the session's business_id to set tenant context for UPDATE.
 pub trait RefreshTokenLookup: Send + Sync {
     fn find_by_hash(
