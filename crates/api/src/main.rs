@@ -2,12 +2,16 @@ use std::process::ExitCode;
 
 use api::config::Config;
 use api::router;
+use api::state::AppState;
+use infra::jwt::JwtService;
 use tokio::net::TcpListener;
-use tracing::{error, info, warn};
+use tower_http::cors::{AllowHeaders, AllowMethods, CorsLayer};
+use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    let _ = dotenvy::dotenv();
     init_tracing();
 
     let config = match Config::from_env() {
@@ -18,7 +22,7 @@ async fn main() -> ExitCode {
         }
     };
 
-    let _pool = match config.database_url.as_deref() {
+    let pool = match config.database_url.as_deref() {
         Some(url) => match infra::db::connect_pool(url, config.db_max_connections).await {
             Ok(pool) => match infra::db::ping_db(&pool).await {
                 Ok(()) => {
@@ -26,7 +30,7 @@ async fn main() -> ExitCode {
                         max_connections = config.db_max_connections,
                         "connected to PostgreSQL database"
                     );
-                    Some(pool)
+                    pool
                 }
                 Err(err) => {
                     error!(error = %err, "PostgreSQL ping failed");
@@ -39,10 +43,26 @@ async fn main() -> ExitCode {
             }
         },
         None => {
-            warn!("DATABASE_URL is not set; starting without database connection");
-            None
+            error!("DATABASE_URL is required for authentication");
+            return ExitCode::FAILURE;
         }
     };
+
+    let jwt_service = JwtService::new(config.jwt_secret.as_bytes());
+    let state = AppState::new(pool, jwt_service);
+
+    let cors = CorsLayer::new()
+        .allow_origin(
+            config
+                .frontend_origin
+                .parse::<axum::http::HeaderValue>()
+                .expect("valid FRONTEND_ORIGIN"),
+        )
+        .allow_methods(AllowMethods::any())
+        .allow_headers(AllowHeaders::any())
+        .allow_credentials(true);
+
+    let app = router(state).layer(cors);
 
     let listener = match TcpListener::bind(config.bind_addr).await {
         Ok(listener) => listener,
@@ -58,7 +78,7 @@ async fn main() -> ExitCode {
         "starting api server"
     );
 
-    if let Err(err) = axum::serve(listener, router())
+    if let Err(err) = axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
         .await
     {

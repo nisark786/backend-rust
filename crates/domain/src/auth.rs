@@ -1,0 +1,137 @@
+//! Authentication domain types: JWT claims, token pairs, and auth-specific errors.
+//!
+//! Pure value types — no I/O, no framework dependency.
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::rbac::PhoneNumber;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuthClaims {
+    pub sub: Uuid,
+    pub business_id: Uuid,
+    pub membership_id: Uuid,
+    pub auth_version: i32,
+    pub exp: i64,
+    pub iat: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct TokenPair {
+    pub access_token: String,
+    pub refresh_token: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct LoginRequest {
+    pub phone_number: PhoneNumber,
+    pub password: String,
+    pub business_id: Uuid,
+}
+
+#[derive(Debug, Clone)]
+pub struct LoginResponse {
+    pub user_id: Uuid,
+    pub business_id: Uuid,
+    pub full_name: String,
+    pub permissions: Vec<String>,
+    pub tokens: TokenPair,
+}
+
+#[derive(Debug, Clone)]
+pub struct RefreshResult {
+    pub tokens: TokenPair,
+    pub claims: AuthClaims,
+}
+
+#[derive(Debug, Clone)]
+pub struct UserRow {
+    pub id: Uuid,
+    pub phone_number: String,
+    pub full_name: String,
+    pub password_hash: String,
+    pub is_active: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct BusinessRow {
+    pub id: Uuid,
+    pub name: String,
+    pub is_active: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct MembershipRow {
+    pub id: Uuid,
+    pub business_id: Uuid,
+    pub user_id: Uuid,
+    pub is_active: bool,
+    pub all_locations: bool,
+    pub auth_version: i32,
+}
+
+#[derive(Debug, Clone)]
+pub struct RefreshSessionRow {
+    pub id: Uuid,
+    pub user_id: Uuid,
+    pub business_id: Uuid,
+    pub family_id: Uuid,
+    pub token_hash: String,
+    pub expires_at: DateTime<Utc>,
+    pub revoked_at: Option<DateTime<Utc>>,
+    pub replaced_by_id: Option<Uuid>,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewRefreshSession {
+    pub user_id: Uuid,
+    pub business_id: Uuid,
+    pub family_id: Uuid,
+    pub token_hash: String,
+    pub expires_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone)]
+pub struct AuditEntry {
+    pub business_id: Option<Uuid>,
+    pub actor_user_id: Option<Uuid>,
+    pub action: String,
+    pub target_type: Option<String>,
+    pub target_id: Option<Uuid>,
+    pub metadata: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct IdentifyBusinessRow {
+    pub id: Uuid,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct IdentifyResponse {
+    pub user_id: Uuid,
+    pub full_name: String,
+    pub businesses: Vec<IdentifyBusinessRow>,
+}
+
+#[derive(Debug, Clone, thiserror::Error)]
+pub enum AuthError {
+    #[error("invalid credentials")]
+    InvalidCredentials,
+    #[error("user account is inactive")]
+    InactiveUser,
+    #[error("business membership is inactive")]
+    InactiveMembership,
+    #[error("business is inactive")]
+    InactiveBusiness,
+    #[error("token has expired")]
+    TokenExpired,
+    #[error("token has been revoked")]
+    TokenRevoked,
+    #[error("token reuse detected — family revoked")]
+    TokenReused,
+    #[error("membership not found")]
+    MembershipNotFound,
+}

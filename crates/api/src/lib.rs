@@ -1,10 +1,16 @@
 //! HTTP/SSE API surface and request/response adapters.
 
+pub mod auth_handlers;
 pub mod config;
+pub mod error;
+pub mod extractors;
+pub mod state;
 
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Serialize;
+
+use crate::state::AppState;
 
 #[derive(Debug, Serialize)]
 struct HealthResponse {
@@ -15,7 +21,13 @@ async fn health() -> Json<HealthResponse> {
     Json(HealthResponse { status: "ok" })
 }
 
-/// Builds the assembled HTTP router.
-pub fn router() -> Router {
-    Router::new().route("/health", get(health))
+/// Builds the assembled HTTP router with shared application state.
+pub fn router(state: AppState) -> Router {
+    Router::new()
+        .route("/health", get(health))
+        .route("/auth/login", post(auth_handlers::login))
+        .route("/auth/refresh", post(auth_handlers::refresh))
+        .route("/auth/logout", post(auth_handlers::logout))
+        .route("/auth/identify", post(auth_handlers::identify))
+        .with_state(state)
 }

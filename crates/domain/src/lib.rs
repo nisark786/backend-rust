@@ -1,1 +1,4 @@
-//! Pure domain core: business rules, typed IDs, and exact decimal math.
+//! Pure domain core: business rules, RBAC policy evaluation, and exact decimal math.
+
+pub mod auth;
+pub mod rbac;

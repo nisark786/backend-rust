@@ -9,6 +9,9 @@ pub struct Config {
     pub bind_addr: SocketAddr,
     pub database_url: Option<String>,
     pub db_max_connections: u32,
+    pub jwt_secret: String,
+    pub cookie_domain: Option<String>,
+    pub frontend_origin: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -17,6 +20,7 @@ pub enum ConfigError {
     InvalidPort(String),
     InvalidDbMaxConnections(String),
     EmptyAppEnv,
+    MissingJwtSecret,
 }
 
 impl fmt::Display for ConfigError {
@@ -28,6 +32,7 @@ impl fmt::Display for ConfigError {
                 write!(f, "invalid DB_MAX_CONNECTIONS value: {val}")
             }
             Self::EmptyAppEnv => write!(f, "APP_ENV must not be empty"),
+            Self::MissingJwtSecret => write!(f, "JWT_SECRET is required"),
         }
     }
 }
@@ -42,31 +47,50 @@ impl Config {
         let port = env::var("PORT").ok();
         let database_url = env::var("DATABASE_URL").ok();
         let db_max_connections = env::var("DB_MAX_CONNECTIONS").ok();
-        Self::from_values_with_db(
+        let jwt_secret = env::var("JWT_SECRET").ok();
+        let cookie_domain = env::var("COOKIE_DOMAIN").ok();
+        let frontend_origin = env::var("FRONTEND_ORIGIN").ok();
+        Self::from_all_values(
             app_env.as_deref(),
             host.as_deref(),
             port.as_deref(),
             database_url.as_deref(),
             db_max_connections.as_deref(),
+            jwt_secret.as_deref(),
+            cookie_domain.as_deref(),
+            frontend_origin.as_deref(),
         )
     }
 
-    /// Parses and validates raw configuration values without database fields.
+    /// Parses and validates raw configuration values without database or auth fields.
     pub fn from_values(
         app_env: Option<&str>,
         host: Option<&str>,
         port: Option<&str>,
     ) -> Result<Self, ConfigError> {
-        Self::from_values_with_db(app_env, host, port, None, None)
+        Self::from_all_values(
+            app_env,
+            host,
+            port,
+            None,
+            None,
+            Some("test-secret-at-least-32-bytes-long!!"),
+            None,
+            None,
+        )
     }
 
     /// Parses and validates all raw configuration values (pure helper for unit tests).
-    pub fn from_values_with_db(
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_all_values(
         app_env: Option<&str>,
         host: Option<&str>,
         port: Option<&str>,
         database_url: Option<&str>,
         db_max_connections: Option<&str>,
+        jwt_secret: Option<&str>,
+        cookie_domain: Option<&str>,
+        frontend_origin: Option<&str>,
     ) -> Result<Self, ConfigError> {
         let app_env = app_env.unwrap_or("development").trim();
         if app_env.is_empty() {
@@ -95,11 +119,30 @@ impl Config {
             .filter(|&n| n > 0)
             .ok_or_else(|| ConfigError::InvalidDbMaxConnections(max_conn_raw.to_string()))?;
 
+        let jwt_secret = jwt_secret
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or(ConfigError::MissingJwtSecret)?
+            .to_string();
+
+        let cookie_domain = cookie_domain
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+
+        let frontend_origin = frontend_origin
+            .unwrap_or("http://localhost:3000")
+            .trim()
+            .to_string();
+
         Ok(Self {
             app_env: app_env.to_string(),
             bind_addr: SocketAddr::new(ip, port),
             database_url,
             db_max_connections,
+            jwt_secret,
+            cookie_domain,
+            frontend_origin,
         })
     }
 }

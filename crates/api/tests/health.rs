@@ -1,13 +1,23 @@
-use api::config::{Config, ConfigError};
+use api::config::Config;
 use api::router;
+use api::state::AppState;
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode};
+use infra::jwt::JwtService;
 use serde_json::Value;
 use tower::ServiceExt;
 
+fn test_state() -> AppState {
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .connect_lazy("postgres://localhost/fake_for_tests")
+        .expect("lazy pool");
+    let jwt_service = JwtService::new(b"test-secret-at-least-32-bytes-long!!");
+    AppState::new(pool, jwt_service)
+}
+
 #[tokio::test]
 async fn health_returns_200_ok_json() {
-    let response = router()
+    let response = router(test_state())
         .oneshot(
             Request::builder()
                 .uri("/health")
@@ -28,7 +38,7 @@ async fn health_returns_200_ok_json() {
 
 #[tokio::test]
 async fn unknown_route_returns_404() {
-    let response = router()
+    let response = router(test_state())
         .oneshot(
             Request::builder()
                 .uri("/does-not-exist")
@@ -49,14 +59,14 @@ fn config_uses_defaults_and_rejects_invalid_values() {
 
     assert_eq!(
         Config::from_values(Some("  "), None, None),
-        Err(ConfigError::EmptyAppEnv)
+        Err(api::config::ConfigError::EmptyAppEnv)
     );
     assert!(matches!(
         Config::from_values(None, Some("not-an-ip"), None),
-        Err(ConfigError::InvalidHost(_))
+        Err(api::config::ConfigError::InvalidHost(_))
     ));
     assert!(matches!(
         Config::from_values(None, None, Some("99999")),
-        Err(ConfigError::InvalidPort(_))
+        Err(api::config::ConfigError::InvalidPort(_))
     ));
 }
