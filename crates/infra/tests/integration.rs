@@ -595,12 +595,11 @@ async fn rls_refresh_direct_select_without_context_is_denied() {
     // Direct table SELECT without tenant context: tracestack_app no longer has
     // the permissive refresh_read policy; refresh_tenant_select requires context.
     // The row must NOT be visible via direct query.
-    let found: Option<Uuid> =
-        sqlx::query_scalar("SELECT id FROM refresh_sessions WHERE id = $1")
-            .bind(session_id)
-            .fetch_optional(&mut *conn)
-            .await
-            .expect("query must succeed (no rows, not an error)");
+    let found: Option<Uuid> = sqlx::query_scalar("SELECT id FROM refresh_sessions WHERE id = $1")
+        .bind(session_id)
+        .fetch_optional(&mut *conn)
+        .await
+        .expect("query must succeed (no rows, not an error)");
 
     assert!(
         found.is_none(),
@@ -1175,7 +1174,10 @@ async fn concurrent_rotation_has_one_successor_and_revocation_sticks() {
     let (a, b) = tokio::join!(repo.rotate_refresh(rotate()), repo.rotate_refresh(rotate()));
     let (winner, loser) = if a.is_ok() { (a, b) } else { (b, a) };
     let successor = winner.unwrap().new_session_id;
-    assert!(matches!(loser, Err(AppError::Auth(AuthError::TokenRevoked))));
+    assert!(matches!(
+        loser,
+        Err(AppError::Auth(AuthError::TokenRevoked))
+    ));
     let lookup = PgRefreshTokenLookup::new(pool.app);
     lookup
         .revoke_family(input.family_id, reg.user_id, reg.business_id)
@@ -1187,7 +1189,10 @@ async fn concurrent_rotation_has_one_successor_and_revocation_sticks() {
             ..rotate()
         })
         .await;
-    assert!(matches!(result, Err(AppError::Auth(AuthError::TokenRevoked))));
+    assert!(matches!(
+        result,
+        Err(AppError::Auth(AuthError::TokenRevoked))
+    ));
 }
 
 #[tokio::test]
@@ -1208,7 +1213,10 @@ async fn expired_session_cannot_rotate() {
             new_expires_at: Utc::now() + Duration::days(1),
         })
         .await;
-    assert!(matches!(result, Err(AppError::Auth(AuthError::TokenExpired))));
+    assert!(matches!(
+        result,
+        Err(AppError::Auth(AuthError::TokenExpired))
+    ));
 }
 
 #[tokio::test]
