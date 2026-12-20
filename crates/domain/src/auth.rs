@@ -24,20 +24,24 @@ pub struct TokenPair {
     pub refresh_token: String,
 }
 
+/// Discriminated result returned by `AuthService::login` and `AuthService::select_business`.
 #[derive(Debug, Clone)]
-pub struct LoginRequest {
-    pub phone_number: PhoneNumber,
-    pub password: String,
-    pub business_id: Uuid,
-}
-
-#[derive(Debug, Clone)]
-pub struct LoginResponse {
-    pub user_id: Uuid,
-    pub business_id: Uuid,
-    pub full_name: String,
-    pub permissions: Vec<String>,
-    pub tokens: TokenPair,
+pub enum LoginResult {
+    Authenticated {
+        user_id: Uuid,
+        business_id: Uuid,
+        full_name: String,
+        business_name: String,
+        permissions: Vec<String>,
+        tokens: TokenPair,
+    },
+    BusinessSelectionRequired {
+        /// Hex encoding of 32 raw random bytes. Client presents this in `POST /auth/select-business`.
+        challenge_token: String,
+        /// Seconds until the challenge expires (300 = 5 minutes).
+        expires_in: u32,
+        businesses: Vec<IdentifyBusinessRow>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -109,13 +113,6 @@ pub struct IdentifyBusinessRow {
     pub name: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
-pub struct IdentifyResponse {
-    pub user_id: Uuid,
-    pub full_name: String,
-    pub businesses: Vec<IdentifyBusinessRow>,
-}
-
 #[derive(Debug, Clone)]
 pub struct RegisterRequest {
     pub phone_number: PhoneNumber,
@@ -124,13 +121,139 @@ pub struct RegisterRequest {
     pub business_name: String,
 }
 
+/// Input for the atomic selection challenge persistence operation.
 #[derive(Debug, Clone)]
-pub struct RegisterResponse {
+pub struct SelectionChallengeInput {
+    pub user_id: Uuid,
+    /// SHA-256 hex hash of the raw challenge token.
+    pub challenge_hash: String,
+    pub expires_at: DateTime<Utc>,
+}
+
+/// Output from atomically consuming a selection challenge.
+#[derive(Debug, Clone)]
+pub struct ConsumeChallengeOutput {
+    pub user_id: Uuid,
+}
+
+/// Input for the atomic registration persistence operation.
+#[derive(Debug, Clone)]
+pub struct RegistrationInput {
+    pub phone_number: String,
+    pub password_hash: String,
+    pub full_name: String,
+    pub business_name: String,
+    /// SHA-256 hex hash of the generated refresh token.
+    pub token_hash: String,
+    pub family_id: Uuid,
+    pub expires_at: DateTime<Utc>,
+}
+
+/// Output from the atomic registration persistence operation.
+#[derive(Debug, Clone)]
+pub struct RegistrationOutput {
     pub user_id: Uuid,
     pub business_id: Uuid,
-    pub full_name: String,
+    pub membership_id: Uuid,
+    pub auth_version: i32,
+    pub is_owner: bool,
     pub permissions: Vec<String>,
-    pub tokens: TokenPair,
+    pub session_id: Uuid,
+}
+
+/// Input for the atomic session creation persistence operation (post-login).
+#[derive(Debug, Clone)]
+pub struct SessionInput {
+    pub user_id: Uuid,
+    pub business_id: Uuid,
+    /// SHA-256 hex hash of the generated refresh token.
+    pub token_hash: String,
+    pub family_id: Uuid,
+    pub expires_at: DateTime<Utc>,
+}
+
+/// Output from the atomic session creation persistence operation.
+#[derive(Debug, Clone)]
+pub struct SessionOutput {
+    pub membership_id: Uuid,
+    pub auth_version: i32,
+    pub is_owner: bool,
+    pub all_locations: bool,
+    pub permissions: Vec<String>,
+    pub session_id: Uuid,
+}
+
+/// Input for the atomic refresh token rotation persistence operation.
+#[derive(Debug, Clone)]
+pub struct RotateInput {
+    pub old_session_id: Uuid,
+    /// Business context needed to set app.current_business_id before locked UPDATE.
+    pub business_id: Uuid,
+    pub new_token_hash: String,
+    pub new_family_id: Uuid,
+    pub new_expires_at: DateTime<Utc>,
+}
+
+/// Output from the atomic refresh rotation persistence operation.
+#[derive(Debug, Clone)]
+pub struct RotateOutput {
+    pub membership_id: Uuid,
+    pub auth_version: i32,
+    pub new_session_id: Uuid,
+}
+
+/// Input for the atomic business-switch persistence operation.
+///
+/// The infra implementation runs two context switches in one transaction:
+/// first sets `app.current_business_id = old_business_id` to revoke the
+/// old refresh family, then switches to `new_business_id` to validate the
+/// target membership and create the new session.
+#[derive(Debug, Clone)]
+pub struct SwitchInput {
+    pub user_id: Uuid,
+    pub old_business_id: Uuid,
+    pub old_family_id: Uuid,
+    pub new_business_id: Uuid,
+    pub new_token_hash: String,
+    pub new_family_id: Uuid,
+    pub new_expires_at: DateTime<Utc>,
+}
+
+/// Output from the atomic business-switch persistence operation.
+#[derive(Debug, Clone)]
+pub struct SwitchOutput {
+    pub membership_id: Uuid,
+    pub auth_version: i32,
+    pub new_session_id: Uuid,
+    pub permissions: Vec<String>,
+}
+
+/// A global authentication event written to auth_events (no RLS).
+#[derive(Debug, Clone)]
+pub struct AuthEvent {
+    pub event_type: String,
+    pub phone_number: Option<String>,
+    pub user_id: Option<Uuid>,
+    pub metadata: serde_json::Value,
+}
+
+/// Full session context returned by `GET /auth/me`.
+///
+/// All fields are derived from the validated JWT claims plus live DB queries for
+/// data not stored in the token (full_name, business_name, is_owner, all_locations,
+/// permissions, available businesses).
+#[derive(Debug, Clone, Serialize)]
+pub struct MeResponse {
+    pub user_id: Uuid,
+    pub full_name: String,
+    pub business_id: Uuid,
+    pub business_name: String,
+    pub membership_id: Uuid,
+    pub auth_version: i32,
+    pub is_owner: bool,
+    pub all_locations: bool,
+    pub permissions: Vec<String>,
+    pub businesses: Vec<IdentifyBusinessRow>,
 }
 
 #[derive(Debug, Clone, thiserror::Error)]
@@ -155,4 +278,6 @@ pub enum AuthError {
     PhoneAlreadyRegistered,
     #[error("password must be at least 8 characters")]
     WeakPassword,
+    #[error("selection challenge is invalid, expired, or already used")]
+    ChallengeInvalid,
 }
