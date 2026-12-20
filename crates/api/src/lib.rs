@@ -25,11 +25,13 @@ async fn health() -> Json<HealthResponse> {
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/health", get(health))
+        .route("/ready", get(auth_handlers::ready))
         .route("/auth/login", post(auth_handlers::login))
         .route(
             "/auth/select-business",
             post(auth_handlers::select_business),
         )
+        .route("/auth/me", get(auth_handlers::me))
         .route("/auth/refresh", post(auth_handlers::refresh))
         .route("/auth/logout", post(auth_handlers::logout))
         .route("/auth/register", post(auth_handlers::register))

@@ -211,6 +211,25 @@ pub struct AuthEvent {
     pub metadata: serde_json::Value,
 }
 
+/// Full session context returned by `GET /auth/me`.
+///
+/// All fields are derived from the validated JWT claims plus live DB queries for
+/// data not stored in the token (full_name, business_name, is_owner, all_locations,
+/// permissions, available businesses).
+#[derive(Debug, Clone, Serialize)]
+pub struct MeResponse {
+    pub user_id: Uuid,
+    pub full_name: String,
+    pub business_id: Uuid,
+    pub business_name: String,
+    pub membership_id: Uuid,
+    pub auth_version: i32,
+    pub is_owner: bool,
+    pub all_locations: bool,
+    pub permissions: Vec<String>,
+    pub businesses: Vec<IdentifyBusinessRow>,
+}
+
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum AuthError {
     #[error("invalid credentials")]

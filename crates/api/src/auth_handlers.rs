@@ -1,18 +1,20 @@
 //! HTTP handlers for authentication endpoints.
 
-use app::auth::AuthService;
+use app::auth::{AuthService, MeRepository};
 use axum::Json;
 use axum::extract::State;
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum_extra::extract::CookieJar;
 use axum_extra::extract::cookie::{Cookie, SameSite};
-use domain::auth::{IdentifyBusinessRow, LoginResult};
+use domain::auth::{IdentifyBusinessRow, LoginResult, MeResponse};
 use domain::rbac::PhoneNumber;
 use serde::{Deserialize, Serialize};
 use time::Duration;
 use uuid::Uuid;
 
 use crate::error::ApiError;
+use crate::extractors::AuthContext;
 use crate::state::AppState;
 
 // ---------------------------------------------------------------------------
@@ -296,6 +298,44 @@ pub async fn logout(
         .add(build_expired_cookie("refresh_token", "/auth"));
 
     Ok((jar, Json(LogoutResponseBody { logged_out: true })))
+}
+
+// ---------------------------------------------------------------------------
+// Handler: GET /auth/me
+// ---------------------------------------------------------------------------
+
+pub async fn me(
+    State(state): State<AppState>,
+    ctx: AuthContext,
+) -> Result<Json<MeResponse>, ApiError> {
+    let response = state
+        .me_repo
+        .get_me(
+            ctx.user_id,
+            ctx.business_id,
+            ctx.membership_id,
+            ctx.auth_version,
+        )
+        .await
+        .map_err(ApiError::from)?;
+    Ok(Json(response))
+}
+
+// ---------------------------------------------------------------------------
+// Handler: GET /ready
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Serialize)]
+pub struct ReadyResponse {
+    pub status: &'static str,
+}
+
+pub async fn ready(State(state): State<AppState>) -> Result<Json<ReadyResponse>, StatusCode> {
+    sqlx::query("SELECT 1")
+        .execute(&state.pool)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    Ok(Json(ReadyResponse { status: "ok" }))
 }
 
 // ---------------------------------------------------------------------------

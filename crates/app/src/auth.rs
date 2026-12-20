@@ -9,8 +9,8 @@ use std::future::Future;
 use chrono::Utc;
 use domain::auth::{
     AuthClaims, AuthError, BusinessRow, ConsumeChallengeOutput, IdentifyBusinessRow, LoginResult,
-    RefreshResult, RegistrationInput, RotateInput, SelectionChallengeInput, SessionInput,
-    TokenPair, UserRow,
+    RefreshResult, RegistrationInput, RotateInput, SelectionChallengeInput, SessionInput, TokenPair,
+    UserRow,
 };
 use uuid::Uuid;
 
@@ -62,6 +62,20 @@ pub trait UserRepository: Send + Sync {
         &self,
         user_id: Uuid,
     ) -> impl Future<Output = Result<Vec<IdentifyBusinessRow>, AppError>> + Send;
+}
+
+/// Full session context query for `GET /auth/me`.
+///
+/// Sets both `app.current_business_id` (for membership/policy queries) and
+/// `app.current_user_id` (for the businesses list) in a single transaction.
+pub trait MeRepository: Send + Sync {
+    fn get_me(
+        &self,
+        user_id: Uuid,
+        business_id: Uuid,
+        membership_id: Uuid,
+        auth_version: i32,
+    ) -> impl Future<Output = Result<domain::auth::MeResponse, AppError>> + Send;
 }
 
 /// Refresh token lookups and family revocation.
