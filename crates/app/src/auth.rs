@@ -6,7 +6,7 @@ use chrono::Utc;
 use domain::auth::{
     AuditEntry, AuthClaims, AuthError, BusinessRow, IdentifyBusinessRow, IdentifyResponse,
     LoginRequest, LoginResponse, MembershipRow, NewRefreshSession, RefreshResult,
-    RefreshSessionRow, TokenPair, UserRow,
+    RefreshSessionRow, RegisterRequest, RegisterResponse, TokenPair, UserRow,
 };
 use domain::rbac::AccessPolicy;
 use uuid::Uuid;
@@ -19,6 +19,7 @@ use crate::error::AppError;
 
 pub trait PasswordHasher: Send + Sync {
     fn verify(&self, password: &str, hash: &str) -> Result<bool, AppError>;
+    fn hash(&self, password: &str) -> Result<String, AppError>;
 }
 
 pub trait TokenService: Send + Sync {
@@ -52,6 +53,19 @@ pub trait UserRepository: Send + Sync {
         &self,
         user_id: Uuid,
     ) -> impl Future<Output = Result<Vec<IdentifyBusinessRow>, AppError>> + Send;
+
+    fn phone_exists(
+        &self,
+        phone: &str,
+    ) -> impl Future<Output = Result<bool, AppError>> + Send;
+
+    fn create_user_with_business(
+        &self,
+        phone: &str,
+        full_name: &str,
+        password_hash: &str,
+        business_name: &str,
+    ) -> impl Future<Output = Result<(Uuid, Uuid), AppError>> + Send;
 }
 
 pub trait PolicyRepository: Send + Sync {
@@ -328,6 +342,88 @@ where
             user_id: user.id,
             full_name: user.full_name,
             businesses,
+        })
+    }
+
+    pub async fn register(&self, req: RegisterRequest) -> Result<RegisterResponse, AppError> {
+        if req.password.len() < 8 {
+            return Err(AuthError::WeakPassword.into());
+        }
+
+        if self.users.phone_exists(req.phone_number.as_str()).await? {
+            return Err(AuthError::PhoneAlreadyRegistered.into());
+        }
+
+        let password_hash = self.password_hasher.hash(&req.password)?;
+
+        let (user_id, business_id) = self
+            .users
+            .create_user_with_business(
+                req.phone_number.as_str(),
+                &req.full_name,
+                &password_hash,
+                &req.business_name,
+            )
+            .await?;
+
+        let membership = self
+            .users
+            .find_membership(user_id, business_id)
+            .await?
+            .ok_or(AuthError::MembershipNotFound)?;
+
+        let policy = self
+            .policies
+            .load_access_policy(membership.id, membership.business_id)
+            .await?;
+
+        let now = Utc::now();
+        let claims = AuthClaims {
+            sub: user_id,
+            business_id: membership.business_id,
+            membership_id: membership.id,
+            auth_version: membership.auth_version,
+            exp: (now + chrono::Duration::minutes(15)).timestamp(),
+            iat: now.timestamp(),
+        };
+
+        let access_token = self.token_service.issue_access_token(&claims)?;
+        let raw_refresh = self.refresh_token_service.generate();
+        let token_hash = self.refresh_token_service.hash(&raw_refresh);
+        let family_id = Uuid::new_v4();
+
+        self.refresh_repo
+            .store(NewRefreshSession {
+                user_id,
+                business_id: membership.business_id,
+                family_id,
+                token_hash,
+                expires_at: now + self.refresh_token_ttl,
+            })
+            .await?;
+
+        let permissions: Vec<String> = policy.role_permissions.iter().cloned().collect();
+
+        self.audit
+            .log(AuditEntry {
+                business_id: Some(membership.business_id),
+                actor_user_id: Some(user_id),
+                action: "auth.register".to_string(),
+                target_type: Some("user".to_string()),
+                target_id: Some(user_id),
+                metadata: serde_json::json!({}),
+            })
+            .await?;
+
+        Ok(RegisterResponse {
+            user_id,
+            business_id: membership.business_id,
+            full_name: req.full_name,
+            permissions,
+            tokens: TokenPair {
+                access_token,
+                refresh_token: raw_refresh,
+            },
         })
     }
 

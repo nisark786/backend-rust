@@ -116,6 +116,23 @@ pub struct IdentifyResponse {
     pub businesses: Vec<IdentifyBusinessRow>,
 }
 
+#[derive(Debug, Clone)]
+pub struct RegisterRequest {
+    pub phone_number: PhoneNumber,
+    pub password: String,
+    pub full_name: String,
+    pub business_name: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct RegisterResponse {
+    pub user_id: Uuid,
+    pub business_id: Uuid,
+    pub full_name: String,
+    pub permissions: Vec<String>,
+    pub tokens: TokenPair,
+}
+
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum AuthError {
     #[error("invalid credentials")]
@@ -134,4 +151,8 @@ pub enum AuthError {
     TokenReused,
     #[error("membership not found")]
     MembershipNotFound,
+    #[error("phone number is already registered")]
+    PhoneAlreadyRegistered,
+    #[error("password must be at least 8 characters")]
+    WeakPassword,
 }

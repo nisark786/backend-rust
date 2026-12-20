@@ -49,6 +49,20 @@ impl UserRepository for MockUserRepo {
     ) -> Result<Vec<IdentifyBusinessRow>, AppError> {
         Ok(self.businesses.clone())
     }
+
+    async fn phone_exists(&self, _phone: &str) -> Result<bool, AppError> {
+        Ok(false)
+    }
+
+    async fn create_user_with_business(
+        &self,
+        _phone: &str,
+        _full_name: &str,
+        _password_hash: &str,
+        _business_name: &str,
+    ) -> Result<(Uuid, Uuid), AppError> {
+        Ok((Uuid::new_v4(), Uuid::new_v4()))
+    }
 }
 
 #[derive(Clone)]
@@ -142,6 +156,10 @@ struct MockPasswordHasher {
 impl PasswordHasher for MockPasswordHasher {
     fn verify(&self, _password: &str, _hash: &str) -> Result<bool, AppError> {
         Ok(self.should_match)
+    }
+
+    fn hash(&self, password: &str) -> Result<String, AppError> {
+        Ok(format!("mock-hash-{password}"))
     }
 }
 

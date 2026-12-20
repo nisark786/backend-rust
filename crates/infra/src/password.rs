@@ -28,4 +28,8 @@ impl PasswordHasher for Argon2Hasher {
             .verify_password(password.as_bytes(), &parsed)
             .is_ok())
     }
+
+    fn hash(&self, password: &str) -> Result<String, AppError> {
+        Self::hash_password(password)
+    }
 }

@@ -5,7 +5,7 @@ use axum::Json;
 use axum::extract::State;
 use axum_extra::extract::CookieJar;
 use axum_extra::extract::cookie::{Cookie, SameSite};
-use domain::auth::{IdentifyResponse, LoginRequest};
+use domain::auth::{IdentifyResponse, LoginRequest, RegisterRequest};
 use domain::rbac::PhoneNumber;
 use serde::{Deserialize, Serialize};
 use time::Duration;
@@ -33,6 +33,14 @@ pub struct LoginResponseBody {
     pub business_id: Uuid,
     pub full_name: String,
     pub permissions: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RegisterBody {
+    pub phone_number: String,
+    pub password: String,
+    pub full_name: String,
+    pub business_name: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -199,4 +207,39 @@ pub async fn identify(
         .map_err(ApiError::from)?;
 
     Ok(Json(result))
+}
+
+pub async fn register(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Json(body): Json<RegisterBody>,
+) -> Result<(CookieJar, Json<LoginResponseBody>), ApiError> {
+    let phone = PhoneNumber::parse(&body.phone_number)
+        .map_err(|_| app::error::AppError::Auth(domain::auth::AuthError::InvalidCredentials))?;
+
+    let auth_service = build_auth_service(&state);
+
+    let result = auth_service
+        .register(RegisterRequest {
+            phone_number: phone,
+            password: body.password,
+            full_name: body.full_name,
+            business_name: body.business_name,
+        })
+        .await
+        .map_err(ApiError::from)?;
+
+    let jar = jar
+        .add(build_access_cookie(&result.tokens.access_token))
+        .add(build_refresh_cookie(&result.tokens.refresh_token));
+
+    Ok((
+        jar,
+        Json(LoginResponseBody {
+            user_id: result.user_id,
+            business_id: result.business_id,
+            full_name: result.full_name,
+            permissions: result.permissions,
+        }),
+    ))
 }

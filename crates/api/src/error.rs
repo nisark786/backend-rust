@@ -38,6 +38,13 @@ impl IntoResponse for ApiError {
                 AuthError::MembershipNotFound => {
                     (StatusCode::FORBIDDEN, "not a member of this business")
                 }
+                AuthError::PhoneAlreadyRegistered => {
+                    (StatusCode::CONFLICT, "phone number is already registered")
+                }
+                AuthError::WeakPassword => (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "password must be at least 8 characters",
+                ),
             },
             AppError::Database(_) => {
                 tracing::error!(error = %self.0, "database error");
