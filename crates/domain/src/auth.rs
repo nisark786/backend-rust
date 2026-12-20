@@ -202,6 +202,32 @@ pub struct RotateOutput {
     pub new_session_id: Uuid,
 }
 
+/// Input for the atomic business-switch persistence operation.
+///
+/// The infra implementation runs two context switches in one transaction:
+/// first sets `app.current_business_id = old_business_id` to revoke the
+/// old refresh family, then switches to `new_business_id` to validate the
+/// target membership and create the new session.
+#[derive(Debug, Clone)]
+pub struct SwitchInput {
+    pub user_id: Uuid,
+    pub old_business_id: Uuid,
+    pub old_family_id: Uuid,
+    pub new_business_id: Uuid,
+    pub new_token_hash: String,
+    pub new_family_id: Uuid,
+    pub new_expires_at: DateTime<Utc>,
+}
+
+/// Output from the atomic business-switch persistence operation.
+#[derive(Debug, Clone)]
+pub struct SwitchOutput {
+    pub membership_id: Uuid,
+    pub auth_version: i32,
+    pub new_session_id: Uuid,
+    pub permissions: Vec<String>,
+}
+
 /// A global authentication event written to auth_events (no RLS).
 #[derive(Debug, Clone)]
 pub struct AuthEvent {

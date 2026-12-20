@@ -34,6 +34,11 @@ pub struct SelectBusinessBody {
 }
 
 #[derive(Debug, Deserialize)]
+pub struct SwitchBusinessBody {
+    pub business_id: Uuid,
+}
+
+#[derive(Debug, Deserialize)]
 pub struct RegisterBody {
     pub phone_number: String,
     pub password: String,
@@ -91,6 +96,7 @@ fn build_auth_service(
     impl app::auth::RefreshTokenService + '_,
     impl app::persistence::AuthEventLogger + '_,
     impl app::persistence::SelectionChallengePersistence + '_,
+    impl app::persistence::SwitchBusinessPersistence + '_,
 > {
     AuthService {
         users: state.user_repo.clone(),
@@ -103,6 +109,7 @@ fn build_auth_service(
         refresh_token_service: state.refresh_token_service.clone(),
         auth_event_logger: state.auth_event_logger.clone(),
         selection_challenge_persistence: state.selection_challenge.clone(),
+        switch_persistence: state.switch_persistence.clone(),
         refresh_token_ttl: chrono::Duration::days(7),
     }
 }
@@ -247,6 +254,65 @@ pub async fn select_business(
         }
         LoginResult::BusinessSelectionRequired { .. } => Err(app::error::AppError::Internal(
             "select_business returned unexpected BusinessSelectionRequired".into(),
+        )
+        .into()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Handler: POST /auth/switch-business
+// ---------------------------------------------------------------------------
+
+pub async fn switch_business(
+    State(state): State<AppState>,
+    ctx: AuthContext,
+    jar: CookieJar,
+    Json(body): Json<SwitchBusinessBody>,
+) -> Result<Response, ApiError> {
+    let refresh_token = jar.get("refresh_token").ok_or(app::error::AppError::Auth(
+        domain::auth::AuthError::InvalidCredentials,
+    ))?;
+
+    let auth_service = build_auth_service(&state);
+
+    let result = auth_service
+        .switch_business(refresh_token.value(), body.business_id)
+        .await
+        .map_err(ApiError::from)?;
+
+    // switch_business always returns Authenticated; guard against accidental variant
+    match result {
+        LoginResult::Authenticated {
+            user_id,
+            business_id,
+            full_name,
+            business_name,
+            permissions,
+            tokens,
+        } => {
+            // Confirm the switch was for the requesting user
+            if user_id != ctx.user_id {
+                return Err(
+                    app::error::AppError::Internal("switch_business user mismatch".into()).into(),
+                );
+            }
+            let jar = jar
+                .add(build_access_cookie(&tokens.access_token))
+                .add(build_refresh_cookie(&tokens.refresh_token));
+            Ok((
+                jar,
+                Json(LoginResponseBody::Authenticated {
+                    user_id,
+                    full_name,
+                    business_id,
+                    business_name,
+                    permissions,
+                }),
+            )
+                .into_response())
+        }
+        LoginResult::BusinessSelectionRequired { .. } => Err(app::error::AppError::Internal(
+            "switch_business returned unexpected BusinessSelectionRequired".into(),
         )
         .into()),
     }

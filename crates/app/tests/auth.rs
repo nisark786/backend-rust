@@ -7,13 +7,14 @@ use app::auth::{
 use app::error::AppError;
 use app::persistence::{
     AuthEventLogger, CreateSessionPersistence, RegisterPersistence, RotateRefreshPersistence,
-    SelectionChallengePersistence,
+    SelectionChallengePersistence, SwitchBusinessPersistence,
 };
 use chrono::{Duration, Utc};
 use domain::auth::{
     AuthClaims, AuthError, AuthEvent, BusinessRow, ConsumeChallengeOutput, IdentifyBusinessRow,
     LoginResult, RefreshSessionRow, RegistrationInput, RegistrationOutput, RotateInput,
-    RotateOutput, SelectionChallengeInput, SessionInput, SessionOutput, UserRow,
+    RotateOutput, SelectionChallengeInput, SessionInput, SessionOutput, SwitchInput, SwitchOutput,
+    UserRow,
 };
 use domain::rbac::PhoneNumber;
 use uuid::Uuid;
@@ -212,6 +213,27 @@ impl SelectionChallengePersistence for MockSelectionChallengePersistence {
 }
 
 #[derive(Clone)]
+struct MockSwitchBusinessPersistence {
+    result: Result<SwitchOutput, AuthError>,
+}
+
+impl MockSwitchBusinessPersistence {
+    fn ok(output: SwitchOutput) -> Self {
+        Self { result: Ok(output) }
+    }
+
+    fn err(e: AuthError) -> Self {
+        Self { result: Err(e) }
+    }
+}
+
+impl SwitchBusinessPersistence for MockSwitchBusinessPersistence {
+    async fn switch_business(&self, _input: SwitchInput) -> Result<SwitchOutput, AppError> {
+        self.result.clone().map_err(AppError::Auth)
+    }
+}
+
+#[derive(Clone)]
 struct MockPasswordHasher {
     should_match: bool,
 }
@@ -346,6 +368,15 @@ fn default_rotate_output() -> RotateOutput {
     }
 }
 
+fn default_switch_output() -> SwitchOutput {
+    SwitchOutput {
+        membership_id: membership_id(),
+        auth_version: 1,
+        new_session_id: Uuid::new_v4(),
+        permissions: vec!["read".to_string(), "write".to_string()],
+    }
+}
+
 type TestService = AuthService<
     MockUserRepo,
     MockRegPersistence,
@@ -357,6 +388,7 @@ type TestService = AuthService<
     MockRefreshTokenService,
     MockAuthEventLogger,
     MockSelectionChallengePersistence,
+    MockSwitchBusinessPersistence,
 >;
 
 #[allow(clippy::too_many_arguments)]
@@ -368,6 +400,7 @@ fn build_service(
     refresh_lookup: MockRefreshLookup,
     auth_event_logger: MockAuthEventLogger,
     selection_challenge: MockSelectionChallengePersistence,
+    switch_persistence: MockSwitchBusinessPersistence,
     password_match: bool,
 ) -> TestService {
     AuthService {
@@ -378,6 +411,7 @@ fn build_service(
         refresh_lookup,
         auth_event_logger,
         selection_challenge_persistence: selection_challenge,
+        switch_persistence,
         password_hasher: MockPasswordHasher {
             should_match: password_match,
         },
@@ -400,6 +434,7 @@ fn default_service(password_match: bool) -> TestService {
         MockRefreshLookup::new(),
         MockAuthEventLogger::new(),
         MockSelectionChallengePersistence::none(),
+        MockSwitchBusinessPersistence::ok(default_switch_output()),
         password_match,
     )
 }
@@ -423,6 +458,7 @@ async fn login_success_single_business_returns_authenticated() {
         MockRefreshLookup::new(),
         auth_event_logger.clone(),
         MockSelectionChallengePersistence::none(),
+        MockSwitchBusinessPersistence::ok(default_switch_output()),
         true,
     );
 
@@ -465,6 +501,7 @@ async fn login_multi_business_returns_selection_required() {
         MockRefreshLookup::new(),
         MockAuthEventLogger::new(),
         selection_challenge.clone(),
+        MockSwitchBusinessPersistence::ok(default_switch_output()),
         true,
     );
 
@@ -501,6 +538,7 @@ async fn login_no_businesses_returns_membership_not_found() {
         MockRefreshLookup::new(),
         MockAuthEventLogger::new(),
         MockSelectionChallengePersistence::none(),
+        MockSwitchBusinessPersistence::ok(default_switch_output()),
         true,
     );
     let phone = PhoneNumber::parse("+919876543210").unwrap();
@@ -530,6 +568,7 @@ async fn login_user_not_found_returns_invalid_credentials() {
         MockRefreshLookup::new(),
         MockAuthEventLogger::new(),
         MockSelectionChallengePersistence::none(),
+        MockSwitchBusinessPersistence::ok(default_switch_output()),
         true,
     );
     let phone = PhoneNumber::parse("+919876543210").unwrap();
@@ -553,6 +592,7 @@ async fn login_inactive_user_returns_error() {
         MockRefreshLookup::new(),
         MockAuthEventLogger::new(),
         MockSelectionChallengePersistence::none(),
+        MockSwitchBusinessPersistence::ok(default_switch_output()),
         true,
     );
     let phone = PhoneNumber::parse("+919876543210").unwrap();
@@ -574,6 +614,7 @@ async fn login_inactive_membership_returns_error() {
         MockRefreshLookup::new(),
         MockAuthEventLogger::new(),
         MockSelectionChallengePersistence::none(),
+        MockSwitchBusinessPersistence::ok(default_switch_output()),
         true,
     );
     let phone = PhoneNumber::parse("+919876543210").unwrap();
@@ -600,6 +641,7 @@ async fn select_business_success_returns_authenticated() {
         MockRefreshLookup::new(),
         MockAuthEventLogger::new(),
         MockSelectionChallengePersistence::returning(challenge_output),
+        MockSwitchBusinessPersistence::ok(default_switch_output()),
         true,
     );
 
@@ -632,6 +674,7 @@ async fn select_business_invalid_challenge_returns_error() {
         MockRefreshLookup::new(),
         MockAuthEventLogger::new(),
         MockSelectionChallengePersistence::none(),
+        MockSwitchBusinessPersistence::ok(default_switch_output()),
         true,
     );
 
@@ -659,6 +702,7 @@ async fn select_business_inactive_business_returns_error() {
         MockRefreshLookup::new(),
         MockAuthEventLogger::new(),
         MockSelectionChallengePersistence::returning(challenge_output),
+        MockSwitchBusinessPersistence::ok(default_switch_output()),
         true,
     );
 
@@ -748,6 +792,7 @@ async fn register_duplicate_phone_returns_error() {
         MockRefreshLookup::new(),
         MockAuthEventLogger::new(),
         MockSelectionChallengePersistence::none(),
+        MockSwitchBusinessPersistence::ok(default_switch_output()),
         true,
     );
     let phone = PhoneNumber::parse("+919876543210").unwrap();
@@ -796,6 +841,7 @@ async fn refresh_success_rotates_tokens() {
         refresh_lookup,
         auth_event_logger.clone(),
         MockSelectionChallengePersistence::none(),
+        MockSwitchBusinessPersistence::ok(default_switch_output()),
         true,
     );
 
@@ -824,6 +870,7 @@ async fn refresh_revoked_token_triggers_family_revoke() {
         refresh_lookup.clone(),
         MockAuthEventLogger::new(),
         MockSelectionChallengePersistence::none(),
+        MockSwitchBusinessPersistence::ok(default_switch_output()),
         true,
     );
 
@@ -853,6 +900,7 @@ async fn refresh_expired_token_returns_error() {
         refresh_lookup,
         MockAuthEventLogger::new(),
         MockSelectionChallengePersistence::none(),
+        MockSwitchBusinessPersistence::ok(default_switch_output()),
         true,
     );
 
@@ -877,6 +925,7 @@ async fn refresh_inactive_membership_returns_error() {
         refresh_lookup,
         MockAuthEventLogger::new(),
         MockSelectionChallengePersistence::none(),
+        MockSwitchBusinessPersistence::ok(default_switch_output()),
         true,
     );
 
@@ -907,6 +956,7 @@ async fn logout_revokes_family_and_logs_event() {
         refresh_lookup.clone(),
         auth_event_logger.clone(),
         MockSelectionChallengePersistence::none(),
+        MockSwitchBusinessPersistence::ok(default_switch_output()),
         true,
     );
 
@@ -932,8 +982,182 @@ async fn logout_unknown_token_succeeds_silently() {
         MockRefreshLookup::new(),
         MockAuthEventLogger::new(),
         MockSelectionChallengePersistence::none(),
+        MockSwitchBusinessPersistence::ok(default_switch_output()),
         true,
     );
 
     service.logout("unknown-token").await.unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// Switch-business tests
+// ---------------------------------------------------------------------------
+
+fn active_refresh_session() -> RefreshSessionRow {
+    RefreshSessionRow {
+        id: Uuid::parse_str("00000000-0000-0000-0000-000000000010").unwrap(),
+        user_id: user_id(),
+        business_id: business_id(),
+        family_id: Uuid::parse_str("00000000-0000-0000-0000-000000000011").unwrap(),
+        token_hash: "mock-hash".to_string(),
+        expires_at: Utc::now() + Duration::days(7),
+        revoked_at: None,
+        replaced_by_id: None,
+    }
+}
+
+fn target_business_id() -> Uuid {
+    Uuid::parse_str("00000000-0000-0000-0000-000000000099").unwrap()
+}
+
+#[tokio::test]
+async fn switch_business_success_returns_authenticated() {
+    let service = build_service(
+        MockUserRepo {
+            user: Some(active_user()),
+            business: Some(BusinessRow {
+                id: target_business_id(),
+                name: "Target Corp".to_string(),
+                is_active: true,
+            }),
+            businesses: one_business(),
+        },
+        MockSessionPersistence::ok(default_session_output()),
+        MockRegPersistence::ok(default_reg_output()),
+        MockRotatePersistence::ok(default_rotate_output()),
+        MockRefreshLookup::new().with_session(active_refresh_session()),
+        MockAuthEventLogger::new(),
+        MockSelectionChallengePersistence::none(),
+        MockSwitchBusinessPersistence::ok(default_switch_output()),
+        true,
+    );
+
+    let result = service
+        .switch_business("mock-refresh-token", target_business_id())
+        .await
+        .unwrap();
+
+    let LoginResult::Authenticated {
+        user_id: got_user_id,
+        business_id: got_business_id,
+        full_name,
+        ..
+    } = result
+    else {
+        panic!("expected Authenticated");
+    };
+
+    assert_eq!(got_user_id, user_id());
+    assert_eq!(got_business_id, target_business_id());
+    assert_eq!(full_name, "Test User");
+}
+
+#[tokio::test]
+async fn switch_business_revoked_token_returns_error() {
+    let revoked_session = RefreshSessionRow {
+        revoked_at: Some(Utc::now() - Duration::seconds(1)),
+        ..active_refresh_session()
+    };
+
+    let service = build_service(
+        MockUserRepo {
+            user: Some(active_user()),
+            business: Some(active_business()),
+            businesses: one_business(),
+        },
+        MockSessionPersistence::ok(default_session_output()),
+        MockRegPersistence::ok(default_reg_output()),
+        MockRotatePersistence::ok(default_rotate_output()),
+        MockRefreshLookup::new().with_session(revoked_session),
+        MockAuthEventLogger::new(),
+        MockSelectionChallengePersistence::none(),
+        MockSwitchBusinessPersistence::ok(default_switch_output()),
+        true,
+    );
+
+    let err = service
+        .switch_business("mock-refresh-token", target_business_id())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, AppError::Auth(AuthError::TokenRevoked)));
+}
+
+#[tokio::test]
+async fn switch_business_expired_token_returns_error() {
+    let expired_session = RefreshSessionRow {
+        expires_at: Utc::now() - Duration::seconds(1),
+        ..active_refresh_session()
+    };
+
+    let service = build_service(
+        MockUserRepo {
+            user: Some(active_user()),
+            business: Some(active_business()),
+            businesses: one_business(),
+        },
+        MockSessionPersistence::ok(default_session_output()),
+        MockRegPersistence::ok(default_reg_output()),
+        MockRotatePersistence::ok(default_rotate_output()),
+        MockRefreshLookup::new().with_session(expired_session),
+        MockAuthEventLogger::new(),
+        MockSelectionChallengePersistence::none(),
+        MockSwitchBusinessPersistence::ok(default_switch_output()),
+        true,
+    );
+
+    let err = service
+        .switch_business("mock-refresh-token", target_business_id())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, AppError::Auth(AuthError::TokenExpired)));
+}
+
+#[tokio::test]
+async fn switch_business_membership_not_found_returns_error() {
+    let service = build_service(
+        MockUserRepo {
+            user: Some(active_user()),
+            business: Some(active_business()),
+            businesses: one_business(),
+        },
+        MockSessionPersistence::ok(default_session_output()),
+        MockRegPersistence::ok(default_reg_output()),
+        MockRotatePersistence::ok(default_rotate_output()),
+        MockRefreshLookup::new().with_session(active_refresh_session()),
+        MockAuthEventLogger::new(),
+        MockSelectionChallengePersistence::none(),
+        MockSwitchBusinessPersistence::err(AuthError::MembershipNotFound),
+        true,
+    );
+
+    let err = service
+        .switch_business("mock-refresh-token", target_business_id())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, AppError::Auth(AuthError::MembershipNotFound)));
+}
+
+#[tokio::test]
+async fn switch_business_inactive_membership_returns_error() {
+    let service = build_service(
+        MockUserRepo {
+            user: Some(active_user()),
+            business: Some(active_business()),
+            businesses: one_business(),
+        },
+        MockSessionPersistence::ok(default_session_output()),
+        MockRegPersistence::ok(default_reg_output()),
+        MockRotatePersistence::ok(default_rotate_output()),
+        MockRefreshLookup::new().with_session(active_refresh_session()),
+        MockAuthEventLogger::new(),
+        MockSelectionChallengePersistence::none(),
+        MockSwitchBusinessPersistence::err(AuthError::InactiveMembership),
+        true,
+    );
+
+    let err = service
+        .switch_business("mock-refresh-token", target_business_id())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, AppError::Auth(AuthError::InactiveMembership)));
 }

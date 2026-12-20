@@ -10,6 +10,7 @@ use infra::repo::registration_repo::PgRegistrationPersistence;
 use infra::repo::rotate_repo::PgRotateRefreshPersistence;
 use infra::repo::selection_challenge_repo::PgSelectionChallengePersistence;
 use infra::repo::session_repo::PgCreateSessionPersistence;
+use infra::repo::switch_repo::PgSwitchBusinessRepository;
 use infra::repo::user_repo::PgUserRepository;
 use sqlx::PgPool;
 
@@ -24,6 +25,7 @@ pub struct AppState {
     pub refresh_lookup: PgRefreshTokenLookup,
     pub auth_event_logger: PgAuthEventLogger,
     pub selection_challenge: PgSelectionChallengePersistence,
+    pub switch_persistence: PgSwitchBusinessRepository,
     pub me_repo: PgMeRepository,
     pub password_hasher: Argon2Hasher,
     pub refresh_token_service: RefreshTokenServiceImpl,
@@ -39,6 +41,7 @@ impl AppState {
             refresh_lookup: PgRefreshTokenLookup::new(pool.clone()),
             auth_event_logger: PgAuthEventLogger::new(pool.clone()),
             selection_challenge: PgSelectionChallengePersistence::new(pool.clone()),
+            switch_persistence: PgSwitchBusinessRepository::new(pool.clone()),
             me_repo: PgMeRepository::new(pool.clone()),
             password_hasher: Argon2Hasher,
             refresh_token_service: RefreshTokenServiceImpl,

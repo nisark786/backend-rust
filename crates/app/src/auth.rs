@@ -9,15 +9,15 @@ use std::future::Future;
 use chrono::Utc;
 use domain::auth::{
     AuthClaims, AuthError, BusinessRow, ConsumeChallengeOutput, IdentifyBusinessRow, LoginResult,
-    RefreshResult, RegistrationInput, RotateInput, SelectionChallengeInput, SessionInput, TokenPair,
-    UserRow,
+    RefreshResult, RegistrationInput, RotateInput, SelectionChallengeInput, SessionInput,
+    SwitchInput, TokenPair, UserRow,
 };
 use uuid::Uuid;
 
 use crate::error::AppError;
 use crate::persistence::{
     AuthEventLogger, CreateSessionPersistence, RegisterPersistence, RotateRefreshPersistence,
-    SelectionChallengePersistence,
+    SelectionChallengePersistence, SwitchBusinessPersistence,
 };
 
 // ---------------------------------------------------------------------------
@@ -101,7 +101,7 @@ pub trait RefreshTokenLookup: Send + Sync {
 // AuthService — composes all ports
 // ---------------------------------------------------------------------------
 
-pub struct AuthService<U, REG, CS, ROT, REV, PH, TS, RTS, AEL, SCP>
+pub struct AuthService<U, REG, CS, ROT, REV, PH, TS, RTS, AEL, SCP, SWB>
 where
     U: UserRepository,
     REG: RegisterPersistence,
@@ -113,6 +113,7 @@ where
     RTS: RefreshTokenService,
     AEL: AuthEventLogger,
     SCP: SelectionChallengePersistence,
+    SWB: SwitchBusinessPersistence,
 {
     pub users: U,
     pub reg_persistence: REG,
@@ -124,11 +125,12 @@ where
     pub refresh_token_service: RTS,
     pub auth_event_logger: AEL,
     pub selection_challenge_persistence: SCP,
+    pub switch_persistence: SWB,
     pub refresh_token_ttl: chrono::Duration,
 }
 
-impl<U, REG, CS, ROT, REV, PH, TS, RTS, AEL, SCP>
-    AuthService<U, REG, CS, ROT, REV, PH, TS, RTS, AEL, SCP>
+impl<U, REG, CS, ROT, REV, PH, TS, RTS, AEL, SCP, SWB>
+    AuthService<U, REG, CS, ROT, REV, PH, TS, RTS, AEL, SCP, SWB>
 where
     U: UserRepository,
     REG: RegisterPersistence,
@@ -140,6 +142,7 @@ where
     RTS: RefreshTokenService,
     AEL: AuthEventLogger,
     SCP: SelectionChallengePersistence,
+    SWB: SwitchBusinessPersistence,
 {
     /// Verify user identity and return either an authenticated session (single business)
     /// or a business selection challenge (multiple businesses).
@@ -450,6 +453,99 @@ where
         }
 
         Ok(())
+    }
+
+    /// Switch the authenticated user to a different business (or re-authenticate to the
+    /// same one). Requires a valid, non-expired, non-revoked refresh token so the
+    /// operation knows which session family to revoke.
+    ///
+    /// For same-business switches the old family is still revoked and a fresh session is
+    /// created — the user remains in the same business with new tokens.
+    pub async fn switch_business(
+        &self,
+        raw_refresh_token: &str,
+        target_business_id: Uuid,
+    ) -> Result<LoginResult, AppError> {
+        let token_hash = self.refresh_token_service.hash(raw_refresh_token);
+
+        let session = self
+            .refresh_lookup
+            .find_by_hash(&token_hash)
+            .await?
+            .ok_or(AuthError::InvalidCredentials)?;
+
+        if session.revoked_at.is_some() {
+            return Err(AuthError::TokenRevoked.into());
+        }
+
+        if session.expires_at < Utc::now() {
+            return Err(AuthError::TokenExpired.into());
+        }
+
+        let now = Utc::now();
+        let new_raw_refresh = self.refresh_token_service.generate();
+        let new_hash = self.refresh_token_service.hash(&new_raw_refresh);
+        let new_family_id = Uuid::new_v4();
+
+        let switch_out = self
+            .switch_persistence
+            .switch_business(SwitchInput {
+                user_id: session.user_id,
+                old_business_id: session.business_id,
+                old_family_id: session.family_id,
+                new_business_id: target_business_id,
+                new_token_hash: new_hash,
+                new_family_id,
+                new_expires_at: now + self.refresh_token_ttl,
+            })
+            .await?;
+
+        let user = self
+            .users
+            .find_by_id(session.user_id)
+            .await?
+            .ok_or_else(|| AppError::Internal("user not found after switch".into()))?;
+
+        let business = self
+            .users
+            .find_business(target_business_id)
+            .await?
+            .ok_or(AuthError::MembershipNotFound)?;
+
+        let claims = AuthClaims {
+            sub: session.user_id,
+            business_id: target_business_id,
+            membership_id: switch_out.membership_id,
+            auth_version: switch_out.auth_version,
+            exp: (now + chrono::Duration::minutes(15)).timestamp(),
+            iat: now.timestamp(),
+        };
+        let access_token = self.token_service.issue_access_token(&claims)?;
+
+        let _ = self
+            .auth_event_logger
+            .log_event(domain::auth::AuthEvent {
+                event_type: "auth.switch_business".to_string(),
+                phone_number: None,
+                user_id: Some(session.user_id),
+                metadata: serde_json::json!({
+                    "from_business_id": session.business_id,
+                    "to_business_id": target_business_id,
+                }),
+            })
+            .await;
+
+        Ok(LoginResult::Authenticated {
+            user_id: session.user_id,
+            business_id: target_business_id,
+            full_name: user.full_name,
+            business_name: business.name,
+            permissions: switch_out.permissions,
+            tokens: TokenPair {
+                access_token,
+                refresh_token: new_raw_refresh,
+            },
+        })
     }
 
     // ---------------------------------------------------------------------------

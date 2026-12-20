@@ -9,7 +9,7 @@ use std::future::Future;
 
 use domain::auth::{
     AuthEvent, ConsumeChallengeOutput, RegistrationInput, RegistrationOutput, RotateInput,
-    RotateOutput, SelectionChallengeInput, SessionInput, SessionOutput,
+    RotateOutput, SelectionChallengeInput, SessionInput, SessionOutput, SwitchInput, SwitchOutput,
 };
 
 use crate::error::AppError;
@@ -51,6 +51,21 @@ pub trait RotateRefreshPersistence: Send + Sync {
 /// calling operation.
 pub trait AuthEventLogger: Send + Sync {
     fn log_event(&self, event: AuthEvent) -> impl Future<Output = Result<(), AppError>> + Send;
+}
+
+/// Atomically switches a user from one business to another in a single transaction:
+///
+/// 1. Sets `app.current_business_id = old_business_id` and revokes the old refresh family.
+/// 2. Sets `app.current_business_id = new_business_id`, validates target membership,
+///    loads the access policy, inserts the new refresh session, and writes an audit log.
+///
+/// Failure before step 2 leaves the old family intact (no inconsistency). Failure
+/// during step 2 rolls back atomically — the old family revocation is also undone.
+pub trait SwitchBusinessPersistence: Send + Sync {
+    fn switch_business(
+        &self,
+        input: SwitchInput,
+    ) -> impl Future<Output = Result<SwitchOutput, AppError>> + Send;
 }
 
 /// Issues and atomically consumes single-use business selection challenges stored
