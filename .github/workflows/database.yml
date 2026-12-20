@@ -18,7 +18,13 @@ jobs:
       - run: rustup component add clippy rustfmt
       - run: cargo test --locked --workspace
       - run: cargo check --locked --workspace --all-targets --all-features
-      - run: cargo install sqlx-cli --version 0.8.6 --locked --no-default-features --features postgres
+      - uses: actions/cache@v5
+        id: sqlx
+        with:
+          path: ~/.cargo/bin/sqlx
+          key: sqlx-cli-0.8.6-postgres-linux-x64
+      - if: steps.sqlx.outputs.cache-hit != 'true'
+        run: cargo install sqlx-cli --version 0.8.6 --locked --no-default-features --features postgres
       - run: bash db/check-foundation.sh
       - run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
       - name: Check formatting

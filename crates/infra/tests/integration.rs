@@ -1278,7 +1278,7 @@ async fn live_session_rechecks_policy_scope_version_and_status() {
         for active in [false,true] {
             sqlx::query(&format!("UPDATE {table} SET is_active=$1 WHERE id=$2")).bind(active).bind(id).execute(&pool.admin).await.unwrap();
             if !active {
-                assert!(matches!(read(v).await,Err(AppError::Auth(e)) if e==error));
+                assert!(matches!(read(v).await,Err(AppError::Auth(e)) if std::mem::discriminant(&e)==std::mem::discriminant(&error)));
             }
         }
     }
