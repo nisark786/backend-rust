@@ -200,10 +200,11 @@ CREATE INDEX IF NOT EXISTS idx_business_memberships_user_id
 CREATE INDEX IF NOT EXISTS idx_refresh_sessions_family_id
     ON refresh_sessions (family_id);
 
--- refresh_sessions: partial index for active (non-revoked) sessions
+-- refresh_sessions: partial index for non-revoked sessions
+-- (expires_at cannot be in the predicate — now() is STABLE not IMMUTABLE)
 CREATE INDEX IF NOT EXISTS idx_refresh_sessions_active
     ON refresh_sessions (user_id, business_id)
-    WHERE revoked_at IS NULL AND expires_at > now();
+    WHERE revoked_at IS NULL;
 
 -- audit_logs: tenant reads filter by business_id
 CREATE INDEX IF NOT EXISTS idx_audit_logs_business_id

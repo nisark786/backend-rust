@@ -13,16 +13,28 @@
 -- ============================================================
 
 -- Object owner: NOLOGIN, no BYPASSRLS. All tables/sequences owned by this role.
-CREATE ROLE IF NOT EXISTS tracestack_owner NOLOGIN;
+DO $$ BEGIN
+  IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'tracestack_owner') THEN
+    CREATE ROLE tracestack_owner NOLOGIN;
+  END IF;
+END $$;
 
 -- Migration executor: LOGIN, runs sqlx migrate run.
 -- Member of tracestack_owner to inherit ownership rights on all objects.
-CREATE ROLE IF NOT EXISTS tracestack_migrator LOGIN;
+DO $$ BEGIN
+  IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'tracestack_migrator') THEN
+    CREATE ROLE tracestack_migrator LOGIN;
+  END IF;
+END $$;
 GRANT tracestack_owner TO tracestack_migrator;
 
 -- Application runtime: LOGIN, least-privilege, restricted grants only.
 -- No CREATEROLE, no BYPASSRLS, no SUPERUSER.
-CREATE ROLE IF NOT EXISTS tracestack_app LOGIN;
+DO $$ BEGIN
+  IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'tracestack_app') THEN
+    CREATE ROLE tracestack_app LOGIN;
+  END IF;
+END $$;
 
 -- Allow tracestack_migrator to SET ROLE tracestack_app in integration tests.
 -- This lets tests run app-layer code as the restricted runtime role.
