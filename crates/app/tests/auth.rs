@@ -7,12 +7,13 @@ use app::auth::{
 use app::error::AppError;
 use app::persistence::{
     AuthEventLogger, CreateSessionPersistence, RegisterPersistence, RotateRefreshPersistence,
+    SelectionChallengePersistence,
 };
 use chrono::{Duration, Utc};
 use domain::auth::{
-    AuthClaims, AuthError, AuthEvent, BusinessRow, IdentifyBusinessRow, RefreshSessionRow,
-    RegistrationInput, RegistrationOutput, RotateInput, RotateOutput, SessionInput, SessionOutput,
-    UserRow,
+    AuthClaims, AuthError, AuthEvent, BusinessRow, ConsumeChallengeOutput, IdentifyBusinessRow,
+    LoginResult, RefreshSessionRow, RegistrationInput, RegistrationOutput, RotateInput,
+    RotateOutput, SelectionChallengeInput, SessionInput, SessionOutput, UserRow,
 };
 use domain::rbac::PhoneNumber;
 use uuid::Uuid;
@@ -30,6 +31,10 @@ struct MockUserRepo {
 
 impl UserRepository for MockUserRepo {
     async fn find_by_phone(&self, _phone: &str) -> Result<Option<UserRow>, AppError> {
+        Ok(self.user.clone())
+    }
+
+    async fn find_by_id(&self, _id: Uuid) -> Result<Option<UserRow>, AppError> {
         Ok(self.user.clone())
     }
 
@@ -168,6 +173,45 @@ impl AuthEventLogger for MockAuthEventLogger {
 }
 
 #[derive(Clone)]
+struct MockSelectionChallengePersistence {
+    consume_result: Option<ConsumeChallengeOutput>,
+    issued: Arc<Mutex<Vec<String>>>,
+}
+
+impl MockSelectionChallengePersistence {
+    fn returning(output: ConsumeChallengeOutput) -> Self {
+        Self {
+            consume_result: Some(output),
+            issued: Arc::new(Mutex::new(vec![])),
+        }
+    }
+
+    fn none() -> Self {
+        Self {
+            consume_result: None,
+            issued: Arc::new(Mutex::new(vec![])),
+        }
+    }
+}
+
+impl SelectionChallengePersistence for MockSelectionChallengePersistence {
+    async fn issue_challenge(&self, input: SelectionChallengeInput) -> Result<(), AppError> {
+        self.issued
+            .lock()
+            .unwrap()
+            .push(input.challenge_hash.clone());
+        Ok(())
+    }
+
+    async fn consume_challenge(
+        &self,
+        _challenge_hash: &str,
+    ) -> Result<Option<ConsumeChallengeOutput>, AppError> {
+        Ok(self.consume_result.clone())
+    }
+}
+
+#[derive(Clone)]
 struct MockPasswordHasher {
     should_match: bool,
 }
@@ -251,6 +295,26 @@ fn active_business() -> BusinessRow {
     }
 }
 
+fn one_business() -> Vec<IdentifyBusinessRow> {
+    vec![IdentifyBusinessRow {
+        id: business_id(),
+        name: "Test Business".to_string(),
+    }]
+}
+
+fn two_businesses() -> Vec<IdentifyBusinessRow> {
+    vec![
+        IdentifyBusinessRow {
+            id: business_id(),
+            name: "Alpha Corp".to_string(),
+        },
+        IdentifyBusinessRow {
+            id: Uuid::parse_str("00000000-0000-0000-0000-000000000099").unwrap(),
+            name: "Beta Ltd".to_string(),
+        },
+    ]
+}
+
 fn default_session_output() -> SessionOutput {
     SessionOutput {
         membership_id: membership_id(),
@@ -282,15 +346,7 @@ fn default_rotate_output() -> RotateOutput {
     }
 }
 
-fn build_service(
-    user_repo: MockUserRepo,
-    session_persistence: MockSessionPersistence,
-    reg_persistence: MockRegPersistence,
-    rotate_persistence: MockRotatePersistence,
-    refresh_lookup: MockRefreshLookup,
-    auth_event_logger: MockAuthEventLogger,
-    password_match: bool,
-) -> AuthService<
+type TestService = AuthService<
     MockUserRepo,
     MockRegPersistence,
     MockSessionPersistence,
@@ -300,7 +356,20 @@ fn build_service(
     MockTokenService,
     MockRefreshTokenService,
     MockAuthEventLogger,
-> {
+    MockSelectionChallengePersistence,
+>;
+
+#[allow(clippy::too_many_arguments)]
+fn build_service(
+    user_repo: MockUserRepo,
+    session_persistence: MockSessionPersistence,
+    reg_persistence: MockRegPersistence,
+    rotate_persistence: MockRotatePersistence,
+    refresh_lookup: MockRefreshLookup,
+    auth_event_logger: MockAuthEventLogger,
+    selection_challenge: MockSelectionChallengePersistence,
+    password_match: bool,
+) -> TestService {
     AuthService {
         users: user_repo,
         reg_persistence,
@@ -308,6 +377,7 @@ fn build_service(
         rotate_persistence,
         refresh_lookup,
         auth_event_logger,
+        selection_challenge_persistence: selection_challenge,
         password_hasher: MockPasswordHasher {
             should_match: password_match,
         },
@@ -317,23 +387,112 @@ fn build_service(
     }
 }
 
-fn default_service(
-    password_match: bool,
-) -> AuthService<
-    MockUserRepo,
-    MockRegPersistence,
-    MockSessionPersistence,
-    MockRotatePersistence,
-    MockRefreshLookup,
-    MockPasswordHasher,
-    MockTokenService,
-    MockRefreshTokenService,
-    MockAuthEventLogger,
-> {
+fn default_service(password_match: bool) -> TestService {
     build_service(
         MockUserRepo {
             user: Some(active_user()),
             business: Some(active_business()),
+            businesses: one_business(),
+        },
+        MockSessionPersistence::ok(default_session_output()),
+        MockRegPersistence::ok(default_reg_output()),
+        MockRotatePersistence::ok(default_rotate_output()),
+        MockRefreshLookup::new(),
+        MockAuthEventLogger::new(),
+        MockSelectionChallengePersistence::none(),
+        password_match,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Login tests — single-business path
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn login_success_single_business_returns_authenticated() {
+    let auth_event_logger = MockAuthEventLogger::new();
+    let service = build_service(
+        MockUserRepo {
+            user: Some(active_user()),
+            business: Some(active_business()),
+            businesses: one_business(),
+        },
+        MockSessionPersistence::ok(default_session_output()),
+        MockRegPersistence::ok(default_reg_output()),
+        MockRotatePersistence::ok(default_rotate_output()),
+        MockRefreshLookup::new(),
+        auth_event_logger.clone(),
+        MockSelectionChallengePersistence::none(),
+        true,
+    );
+
+    let phone = PhoneNumber::parse("+919876543210").unwrap();
+    let result = service.login(&phone, "correct-password").await.unwrap();
+
+    let LoginResult::Authenticated {
+        user_id,
+        business_id,
+        full_name,
+        permissions,
+        tokens,
+        ..
+    } = result
+    else {
+        panic!("expected Authenticated, got BusinessSelectionRequired");
+    };
+
+    assert_eq!(user_id, self::user_id());
+    assert_eq!(business_id, self::business_id());
+    assert_eq!(full_name, "Test User");
+    assert!(!tokens.access_token.is_empty());
+    assert!(!tokens.refresh_token.is_empty());
+    assert!(!permissions.is_empty());
+    assert_eq!(auth_event_logger.events.lock().unwrap()[0], "auth.login");
+}
+
+#[tokio::test]
+async fn login_multi_business_returns_selection_required() {
+    let selection_challenge = MockSelectionChallengePersistence::none();
+    let service = build_service(
+        MockUserRepo {
+            user: Some(active_user()),
+            business: None,
+            businesses: two_businesses(),
+        },
+        MockSessionPersistence::ok(default_session_output()),
+        MockRegPersistence::ok(default_reg_output()),
+        MockRotatePersistence::ok(default_rotate_output()),
+        MockRefreshLookup::new(),
+        MockAuthEventLogger::new(),
+        selection_challenge.clone(),
+        true,
+    );
+
+    let phone = PhoneNumber::parse("+919876543210").unwrap();
+    let result = service.login(&phone, "correct-password").await.unwrap();
+
+    let LoginResult::BusinessSelectionRequired {
+        challenge_token,
+        expires_in,
+        businesses,
+    } = result
+    else {
+        panic!("expected BusinessSelectionRequired, got Authenticated");
+    };
+
+    assert!(!challenge_token.is_empty());
+    assert_eq!(expires_in, 300);
+    assert_eq!(businesses.len(), 2);
+    assert_eq!(businesses[0].name, "Alpha Corp");
+    assert_eq!(selection_challenge.issued.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn login_no_businesses_returns_membership_not_found() {
+    let service = build_service(
+        MockUserRepo {
+            user: Some(active_user()),
+            business: None,
             businesses: vec![],
         },
         MockSessionPersistence::ok(default_session_output()),
@@ -341,54 +500,19 @@ fn default_service(
         MockRotatePersistence::ok(default_rotate_output()),
         MockRefreshLookup::new(),
         MockAuthEventLogger::new(),
-        password_match,
-    )
-}
-
-// ---------------------------------------------------------------------------
-// Login tests
-// ---------------------------------------------------------------------------
-
-#[tokio::test]
-async fn login_success_returns_tokens_and_user_info() {
-    let auth_event_logger = MockAuthEventLogger::new();
-    let service = build_service(
-        MockUserRepo {
-            user: Some(active_user()),
-            business: Some(active_business()),
-            businesses: vec![],
-        },
-        MockSessionPersistence::ok(default_session_output()),
-        MockRegPersistence::ok(default_reg_output()),
-        MockRotatePersistence::ok(default_rotate_output()),
-        MockRefreshLookup::new(),
-        auth_event_logger.clone(),
+        MockSelectionChallengePersistence::none(),
         true,
     );
-
     let phone = PhoneNumber::parse("+919876543210").unwrap();
-    let result = service
-        .login(&phone, "correct-password", business_id())
-        .await
-        .unwrap();
-
-    assert_eq!(result.user_id, user_id());
-    assert_eq!(result.business_id, business_id());
-    assert_eq!(result.full_name, "Test User");
-    assert!(!result.tokens.access_token.is_empty());
-    assert!(!result.tokens.refresh_token.is_empty());
-    assert!(!result.permissions.is_empty());
-    assert_eq!(auth_event_logger.events.lock().unwrap()[0], "auth.login");
+    let err = service.login(&phone, "pw").await.unwrap_err();
+    assert!(matches!(err, AppError::Auth(AuthError::MembershipNotFound)));
 }
 
 #[tokio::test]
 async fn login_wrong_password_returns_invalid_credentials() {
     let service = default_service(false);
     let phone = PhoneNumber::parse("+919876543210").unwrap();
-    let err = service
-        .login(&phone, "wrong", business_id())
-        .await
-        .unwrap_err();
+    let err = service.login(&phone, "wrong").await.unwrap_err();
     assert!(matches!(err, AppError::Auth(AuthError::InvalidCredentials)));
 }
 
@@ -397,7 +521,7 @@ async fn login_user_not_found_returns_invalid_credentials() {
     let service = build_service(
         MockUserRepo {
             user: None,
-            business: Some(active_business()),
+            business: None,
             businesses: vec![],
         },
         MockSessionPersistence::ok(default_session_output()),
@@ -405,13 +529,11 @@ async fn login_user_not_found_returns_invalid_credentials() {
         MockRotatePersistence::ok(default_rotate_output()),
         MockRefreshLookup::new(),
         MockAuthEventLogger::new(),
+        MockSelectionChallengePersistence::none(),
         true,
     );
     let phone = PhoneNumber::parse("+919876543210").unwrap();
-    let err = service
-        .login(&phone, "pw", business_id())
-        .await
-        .unwrap_err();
+    let err = service.login(&phone, "pw").await.unwrap_err();
     assert!(matches!(err, AppError::Auth(AuthError::InvalidCredentials)));
 }
 
@@ -422,6 +544,53 @@ async fn login_inactive_user_returns_error() {
     let service = build_service(
         MockUserRepo {
             user: Some(user),
+            business: None,
+            businesses: vec![],
+        },
+        MockSessionPersistence::ok(default_session_output()),
+        MockRegPersistence::ok(default_reg_output()),
+        MockRotatePersistence::ok(default_rotate_output()),
+        MockRefreshLookup::new(),
+        MockAuthEventLogger::new(),
+        MockSelectionChallengePersistence::none(),
+        true,
+    );
+    let phone = PhoneNumber::parse("+919876543210").unwrap();
+    let err = service.login(&phone, "pw").await.unwrap_err();
+    assert!(matches!(err, AppError::Auth(AuthError::InactiveUser)));
+}
+
+#[tokio::test]
+async fn login_inactive_membership_returns_error() {
+    let service = build_service(
+        MockUserRepo {
+            user: Some(active_user()),
+            business: None,
+            businesses: one_business(),
+        },
+        MockSessionPersistence::err(AuthError::InactiveMembership),
+        MockRegPersistence::ok(default_reg_output()),
+        MockRotatePersistence::ok(default_rotate_output()),
+        MockRefreshLookup::new(),
+        MockAuthEventLogger::new(),
+        MockSelectionChallengePersistence::none(),
+        true,
+    );
+    let phone = PhoneNumber::parse("+919876543210").unwrap();
+    let err = service.login(&phone, "pw").await.unwrap_err();
+    assert!(matches!(err, AppError::Auth(AuthError::InactiveMembership)));
+}
+
+// ---------------------------------------------------------------------------
+// Select-business tests
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn select_business_success_returns_authenticated() {
+    let challenge_output = ConsumeChallengeOutput { user_id: user_id() };
+    let service = build_service(
+        MockUserRepo {
+            user: Some(active_user()),
             business: Some(active_business()),
             businesses: vec![],
         },
@@ -430,20 +599,54 @@ async fn login_inactive_user_returns_error() {
         MockRotatePersistence::ok(default_rotate_output()),
         MockRefreshLookup::new(),
         MockAuthEventLogger::new(),
+        MockSelectionChallengePersistence::returning(challenge_output),
         true,
     );
-    let phone = PhoneNumber::parse("+919876543210").unwrap();
-    let err = service
-        .login(&phone, "pw", business_id())
+
+    let result = service
+        .select_business("some-challenge-token", business_id())
         .await
-        .unwrap_err();
-    assert!(matches!(err, AppError::Auth(AuthError::InactiveUser)));
+        .unwrap();
+
+    let LoginResult::Authenticated {
+        user_id, full_name, ..
+    } = result
+    else {
+        panic!("expected Authenticated");
+    };
+    assert_eq!(user_id, self::user_id());
+    assert_eq!(full_name, "Test User");
 }
 
 #[tokio::test]
-async fn login_inactive_business_returns_error() {
+async fn select_business_invalid_challenge_returns_error() {
+    let service = build_service(
+        MockUserRepo {
+            user: Some(active_user()),
+            business: Some(active_business()),
+            businesses: vec![],
+        },
+        MockSessionPersistence::ok(default_session_output()),
+        MockRegPersistence::ok(default_reg_output()),
+        MockRotatePersistence::ok(default_rotate_output()),
+        MockRefreshLookup::new(),
+        MockAuthEventLogger::new(),
+        MockSelectionChallengePersistence::none(),
+        true,
+    );
+
+    let err = service
+        .select_business("bad-token", business_id())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, AppError::Auth(AuthError::ChallengeInvalid)));
+}
+
+#[tokio::test]
+async fn select_business_inactive_business_returns_error() {
     let mut biz = active_business();
     biz.is_active = false;
+    let challenge_output = ConsumeChallengeOutput { user_id: user_id() };
     let service = build_service(
         MockUserRepo {
             user: Some(active_user()),
@@ -455,60 +658,15 @@ async fn login_inactive_business_returns_error() {
         MockRotatePersistence::ok(default_rotate_output()),
         MockRefreshLookup::new(),
         MockAuthEventLogger::new(),
+        MockSelectionChallengePersistence::returning(challenge_output),
         true,
     );
-    let phone = PhoneNumber::parse("+919876543210").unwrap();
+
     let err = service
-        .login(&phone, "pw", business_id())
+        .select_business("some-challenge", business_id())
         .await
         .unwrap_err();
     assert!(matches!(err, AppError::Auth(AuthError::InactiveBusiness)));
-}
-
-#[tokio::test]
-async fn login_inactive_membership_returns_error() {
-    let service = build_service(
-        MockUserRepo {
-            user: Some(active_user()),
-            business: Some(active_business()),
-            businesses: vec![],
-        },
-        MockSessionPersistence::err(AuthError::InactiveMembership),
-        MockRegPersistence::ok(default_reg_output()),
-        MockRotatePersistence::ok(default_rotate_output()),
-        MockRefreshLookup::new(),
-        MockAuthEventLogger::new(),
-        true,
-    );
-    let phone = PhoneNumber::parse("+919876543210").unwrap();
-    let err = service
-        .login(&phone, "pw", business_id())
-        .await
-        .unwrap_err();
-    assert!(matches!(err, AppError::Auth(AuthError::InactiveMembership)));
-}
-
-#[tokio::test]
-async fn login_no_membership_returns_not_found() {
-    let service = build_service(
-        MockUserRepo {
-            user: Some(active_user()),
-            business: Some(active_business()),
-            businesses: vec![],
-        },
-        MockSessionPersistence::err(AuthError::MembershipNotFound),
-        MockRegPersistence::ok(default_reg_output()),
-        MockRotatePersistence::ok(default_rotate_output()),
-        MockRefreshLookup::new(),
-        MockAuthEventLogger::new(),
-        true,
-    );
-    let phone = PhoneNumber::parse("+919876543210").unwrap();
-    let err = service
-        .login(&phone, "pw", business_id())
-        .await
-        .unwrap_err();
-    assert!(matches!(err, AppError::Auth(AuthError::MembershipNotFound)));
 }
 
 // ---------------------------------------------------------------------------
@@ -516,16 +674,30 @@ async fn login_no_membership_returns_not_found() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn register_success_returns_tokens() {
+async fn register_success_returns_authenticated() {
     let service = default_service(true);
     let phone = PhoneNumber::parse("+919876543210").unwrap();
     let result = service
         .register(&phone, "12345678", "Test User", "My Business")
         .await
         .unwrap();
-    assert_eq!(result.user_id, user_id());
-    assert_eq!(result.business_id, business_id());
-    assert!(!result.tokens.access_token.is_empty());
+
+    let LoginResult::Authenticated {
+        user_id,
+        business_id,
+        full_name,
+        business_name,
+        tokens,
+        ..
+    } = result
+    else {
+        panic!("expected Authenticated");
+    };
+    assert_eq!(user_id, self::user_id());
+    assert_eq!(business_id, self::business_id());
+    assert_eq!(full_name, "Test User");
+    assert_eq!(business_name, "My Business");
+    assert!(!tokens.access_token.is_empty());
 }
 
 #[tokio::test]
@@ -543,7 +715,6 @@ async fn register_weak_password_returns_error() {
 async fn register_weak_password_unicode_8_chars_allowed() {
     let service = default_service(true);
     let phone = PhoneNumber::parse("+919876543210").unwrap();
-    // 8 emoji = 8 Unicode scalar values, should pass
     let emoji_pw = "😀😁😂😃😄😅😆😇";
     assert_eq!(emoji_pw.chars().count(), 8);
     let result = service.register(&phone, emoji_pw, "Name", "Biz").await;
@@ -569,13 +740,14 @@ async fn register_duplicate_phone_returns_error() {
         MockUserRepo {
             user: Some(active_user()),
             business: Some(active_business()),
-            businesses: vec![],
+            businesses: one_business(),
         },
         MockSessionPersistence::ok(default_session_output()),
         MockRegPersistence::err(AuthError::PhoneAlreadyRegistered),
         MockRotatePersistence::ok(default_rotate_output()),
         MockRefreshLookup::new(),
         MockAuthEventLogger::new(),
+        MockSelectionChallengePersistence::none(),
         true,
     );
     let phone = PhoneNumber::parse("+919876543210").unwrap();
@@ -623,6 +795,7 @@ async fn refresh_success_rotates_tokens() {
         MockRotatePersistence::ok(default_rotate_output()),
         refresh_lookup,
         auth_event_logger.clone(),
+        MockSelectionChallengePersistence::none(),
         true,
     );
 
@@ -650,6 +823,7 @@ async fn refresh_revoked_token_triggers_family_revoke() {
         MockRotatePersistence::ok(default_rotate_output()),
         refresh_lookup.clone(),
         MockAuthEventLogger::new(),
+        MockSelectionChallengePersistence::none(),
         true,
     );
 
@@ -678,6 +852,7 @@ async fn refresh_expired_token_returns_error() {
         MockRotatePersistence::ok(default_rotate_output()),
         refresh_lookup,
         MockAuthEventLogger::new(),
+        MockSelectionChallengePersistence::none(),
         true,
     );
 
@@ -701,6 +876,7 @@ async fn refresh_inactive_membership_returns_error() {
         MockRotatePersistence::err(AuthError::InactiveMembership),
         refresh_lookup,
         MockAuthEventLogger::new(),
+        MockSelectionChallengePersistence::none(),
         true,
     );
 
@@ -730,6 +906,7 @@ async fn logout_revokes_family_and_logs_event() {
         MockRotatePersistence::ok(default_rotate_output()),
         refresh_lookup.clone(),
         auth_event_logger.clone(),
+        MockSelectionChallengePersistence::none(),
         true,
     );
 
@@ -754,92 +931,9 @@ async fn logout_unknown_token_succeeds_silently() {
         MockRotatePersistence::ok(default_rotate_output()),
         MockRefreshLookup::new(),
         MockAuthEventLogger::new(),
+        MockSelectionChallengePersistence::none(),
         true,
     );
 
     service.logout("unknown-token").await.unwrap();
-}
-
-// ---------------------------------------------------------------------------
-// Identify tests
-// ---------------------------------------------------------------------------
-
-#[tokio::test]
-async fn identify_returns_user_businesses() {
-    let biz_a = IdentifyBusinessRow {
-        id: Uuid::new_v4(),
-        name: "Alpha Corp".to_string(),
-    };
-    let biz_b = IdentifyBusinessRow {
-        id: Uuid::new_v4(),
-        name: "Beta Ltd".to_string(),
-    };
-    let auth_event_logger = MockAuthEventLogger::new();
-
-    let service = build_service(
-        MockUserRepo {
-            user: Some(active_user()),
-            business: None,
-            businesses: vec![biz_a.clone(), biz_b.clone()],
-        },
-        MockSessionPersistence::ok(default_session_output()),
-        MockRegPersistence::ok(default_reg_output()),
-        MockRotatePersistence::ok(default_rotate_output()),
-        MockRefreshLookup::new(),
-        auth_event_logger.clone(),
-        true,
-    );
-
-    let phone = PhoneNumber::parse("+919876543210").unwrap();
-    let result = service.identify(&phone, "correct-password").await.unwrap();
-    assert_eq!(result.user_id, user_id());
-    assert_eq!(result.full_name, "Test User");
-    assert_eq!(result.businesses.len(), 2);
-    assert_eq!(result.businesses[0].name, "Alpha Corp");
-    assert_eq!(auth_event_logger.events.lock().unwrap()[0], "auth.identify");
-}
-
-#[tokio::test]
-async fn identify_wrong_password_returns_invalid_credentials() {
-    let service = build_service(
-        MockUserRepo {
-            user: Some(active_user()),
-            business: None,
-            businesses: vec![],
-        },
-        MockSessionPersistence::ok(default_session_output()),
-        MockRegPersistence::ok(default_reg_output()),
-        MockRotatePersistence::ok(default_rotate_output()),
-        MockRefreshLookup::new(),
-        MockAuthEventLogger::new(),
-        false,
-    );
-    let phone = PhoneNumber::parse("+919876543210").unwrap();
-    let err = service.identify(&phone, "wrong").await.unwrap_err();
-    assert!(matches!(err, AppError::Auth(AuthError::InvalidCredentials)));
-}
-
-#[tokio::test]
-async fn identify_inactive_user_returns_error() {
-    let mut user = active_user();
-    user.is_active = false;
-    let service = build_service(
-        MockUserRepo {
-            user: Some(user),
-            business: None,
-            businesses: vec![],
-        },
-        MockSessionPersistence::ok(default_session_output()),
-        MockRegPersistence::ok(default_reg_output()),
-        MockRotatePersistence::ok(default_rotate_output()),
-        MockRefreshLookup::new(),
-        MockAuthEventLogger::new(),
-        true,
-    );
-    let phone = PhoneNumber::parse("+919876543210").unwrap();
-    let err = service
-        .identify(&phone, "correct-password")
-        .await
-        .unwrap_err();
-    assert!(matches!(err, AppError::Auth(AuthError::InactiveUser)));
 }

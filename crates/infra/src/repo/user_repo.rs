@@ -18,6 +18,26 @@ impl PgUserRepository {
 }
 
 impl UserRepository for PgUserRepository {
+    async fn find_by_id(&self, id: Uuid) -> Result<Option<UserRow>, AppError> {
+        let row = sqlx::query(
+            "SELECT id, phone_number, full_name, password_hash, is_active
+             FROM users
+             WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+
+        Ok(row.map(|r| UserRow {
+            id: r.get("id"),
+            phone_number: r.get("phone_number"),
+            full_name: r.get("full_name"),
+            password_hash: r.get("password_hash"),
+            is_active: r.get("is_active"),
+        }))
+    }
+
     async fn find_by_phone(&self, phone: &str) -> Result<Option<UserRow>, AppError> {
         let row = sqlx::query(
             "SELECT id, phone_number, full_name, password_hash, is_active

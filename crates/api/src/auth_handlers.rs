@@ -3,9 +3,10 @@
 use app::auth::AuthService;
 use axum::Json;
 use axum::extract::State;
+use axum::response::{IntoResponse, Response};
 use axum_extra::extract::CookieJar;
 use axum_extra::extract::cookie::{Cookie, SameSite};
-use domain::auth::IdentifyResponse;
+use domain::auth::{IdentifyBusinessRow, LoginResult};
 use domain::rbac::PhoneNumber;
 use serde::{Deserialize, Serialize};
 use time::Duration;
@@ -14,25 +15,20 @@ use uuid::Uuid;
 use crate::error::ApiError;
 use crate::state::AppState;
 
-#[derive(Debug, Deserialize)]
-pub struct IdentifyBody {
-    pub phone_number: String,
-    pub password: String,
-}
+// ---------------------------------------------------------------------------
+// Request bodies
+// ---------------------------------------------------------------------------
 
 #[derive(Debug, Deserialize)]
 pub struct LoginBody {
     pub phone_number: String,
     pub password: String,
-    pub business_id: Uuid,
 }
 
-#[derive(Debug, Serialize)]
-pub struct LoginResponseBody {
-    pub user_id: Uuid,
+#[derive(Debug, Deserialize)]
+pub struct SelectBusinessBody {
+    pub challenge_token: String,
     pub business_id: Uuid,
-    pub full_name: String,
-    pub permissions: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -43,6 +39,10 @@ pub struct RegisterBody {
     pub business_name: String,
 }
 
+// ---------------------------------------------------------------------------
+// Response bodies
+// ---------------------------------------------------------------------------
+
 #[derive(Debug, Serialize)]
 pub struct RefreshResponseBody {
     pub refreshed: bool,
@@ -52,6 +52,29 @@ pub struct RefreshResponseBody {
 pub struct LogoutResponseBody {
     pub logged_out: bool,
 }
+
+/// Serialises as `{ "type": "authenticated", ... }` or
+/// `{ "type": "business_selection_required", ... }`.
+#[derive(Debug, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum LoginResponseBody {
+    Authenticated {
+        user_id: Uuid,
+        full_name: String,
+        business_id: Uuid,
+        business_name: String,
+        permissions: Vec<String>,
+    },
+    BusinessSelectionRequired {
+        challenge_token: String,
+        expires_in: u32,
+        businesses: Vec<IdentifyBusinessRow>,
+    },
+}
+
+// ---------------------------------------------------------------------------
+// Service builder
+// ---------------------------------------------------------------------------
 
 fn build_auth_service(
     state: &AppState,
@@ -65,6 +88,7 @@ fn build_auth_service(
     impl app::auth::TokenService + '_,
     impl app::auth::RefreshTokenService + '_,
     impl app::persistence::AuthEventLogger + '_,
+    impl app::persistence::SelectionChallengePersistence + '_,
 > {
     AuthService {
         users: state.user_repo.clone(),
@@ -76,6 +100,7 @@ fn build_auth_service(
         token_service: state.jwt_service.clone(),
         refresh_token_service: state.refresh_token_service.clone(),
         auth_event_logger: state.auth_event_logger.clone(),
+        selection_challenge_persistence: state.selection_challenge.clone(),
         refresh_token_ttl: chrono::Duration::days(7),
     }
 }
@@ -122,35 +147,112 @@ fn build_expired_cookie(name: &str, path: &str) -> Cookie<'static> {
     builder.build()
 }
 
+// ---------------------------------------------------------------------------
+// Handler: POST /auth/login
+// ---------------------------------------------------------------------------
+
 pub async fn login(
     State(state): State<AppState>,
     jar: CookieJar,
     Json(body): Json<LoginBody>,
-) -> Result<(CookieJar, Json<LoginResponseBody>), ApiError> {
+) -> Result<Response, ApiError> {
     let phone = PhoneNumber::parse(&body.phone_number)
         .map_err(|_| app::error::AppError::Auth(domain::auth::AuthError::InvalidCredentials))?;
 
     let auth_service = build_auth_service(&state);
 
     let result = auth_service
-        .login(&phone, &body.password, body.business_id)
+        .login(&phone, &body.password)
         .await
         .map_err(ApiError::from)?;
 
-    let jar = jar
-        .add(build_access_cookie(&result.tokens.access_token))
-        .add(build_refresh_cookie(&result.tokens.refresh_token));
-
-    Ok((
-        jar,
-        Json(LoginResponseBody {
-            user_id: result.user_id,
-            business_id: result.business_id,
-            full_name: result.full_name,
-            permissions: result.permissions,
-        }),
-    ))
+    match result {
+        LoginResult::Authenticated {
+            user_id,
+            business_id,
+            full_name,
+            business_name,
+            permissions,
+            tokens,
+        } => {
+            let jar = jar
+                .add(build_access_cookie(&tokens.access_token))
+                .add(build_refresh_cookie(&tokens.refresh_token));
+            Ok((
+                jar,
+                Json(LoginResponseBody::Authenticated {
+                    user_id,
+                    full_name,
+                    business_id,
+                    business_name,
+                    permissions,
+                }),
+            )
+                .into_response())
+        }
+        LoginResult::BusinessSelectionRequired {
+            challenge_token,
+            expires_in,
+            businesses,
+        } => Ok(Json(LoginResponseBody::BusinessSelectionRequired {
+            challenge_token,
+            expires_in,
+            businesses,
+        })
+        .into_response()),
+    }
 }
+
+// ---------------------------------------------------------------------------
+// Handler: POST /auth/select-business
+// ---------------------------------------------------------------------------
+
+pub async fn select_business(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Json(body): Json<SelectBusinessBody>,
+) -> Result<Response, ApiError> {
+    let auth_service = build_auth_service(&state);
+
+    let result = auth_service
+        .select_business(&body.challenge_token, body.business_id)
+        .await
+        .map_err(ApiError::from)?;
+
+    match result {
+        LoginResult::Authenticated {
+            user_id,
+            business_id,
+            full_name,
+            business_name,
+            permissions,
+            tokens,
+        } => {
+            let jar = jar
+                .add(build_access_cookie(&tokens.access_token))
+                .add(build_refresh_cookie(&tokens.refresh_token));
+            Ok((
+                jar,
+                Json(LoginResponseBody::Authenticated {
+                    user_id,
+                    full_name,
+                    business_id,
+                    business_name,
+                    permissions,
+                }),
+            )
+                .into_response())
+        }
+        LoginResult::BusinessSelectionRequired { .. } => Err(app::error::AppError::Internal(
+            "select_business returned unexpected BusinessSelectionRequired".into(),
+        )
+        .into()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Handler: POST /auth/refresh
+// ---------------------------------------------------------------------------
 
 pub async fn refresh(
     State(state): State<AppState>,
@@ -173,6 +275,10 @@ pub async fn refresh(
     Ok((jar, Json(RefreshResponseBody { refreshed: true })))
 }
 
+// ---------------------------------------------------------------------------
+// Handler: POST /auth/logout
+// ---------------------------------------------------------------------------
+
 pub async fn logout(
     State(state): State<AppState>,
     jar: CookieJar,
@@ -192,28 +298,15 @@ pub async fn logout(
     Ok((jar, Json(LogoutResponseBody { logged_out: true })))
 }
 
-pub async fn identify(
-    State(state): State<AppState>,
-    Json(body): Json<IdentifyBody>,
-) -> Result<Json<IdentifyResponse>, ApiError> {
-    let phone = PhoneNumber::parse(&body.phone_number)
-        .map_err(|_| app::error::AppError::Auth(domain::auth::AuthError::InvalidCredentials))?;
-
-    let auth_service = build_auth_service(&state);
-
-    let result = auth_service
-        .identify(&phone, &body.password)
-        .await
-        .map_err(ApiError::from)?;
-
-    Ok(Json(result))
-}
+// ---------------------------------------------------------------------------
+// Handler: POST /auth/register
+// ---------------------------------------------------------------------------
 
 pub async fn register(
     State(state): State<AppState>,
     jar: CookieJar,
     Json(body): Json<RegisterBody>,
-) -> Result<(CookieJar, Json<LoginResponseBody>), ApiError> {
+) -> Result<Response, ApiError> {
     let phone = PhoneNumber::parse(&body.phone_number)
         .map_err(|_| app::error::AppError::Auth(domain::auth::AuthError::InvalidCredentials))?;
 
@@ -224,17 +317,33 @@ pub async fn register(
         .await
         .map_err(ApiError::from)?;
 
-    let jar = jar
-        .add(build_access_cookie(&result.tokens.access_token))
-        .add(build_refresh_cookie(&result.tokens.refresh_token));
-
-    Ok((
-        jar,
-        Json(LoginResponseBody {
-            user_id: result.user_id,
-            business_id: result.business_id,
-            full_name: result.full_name,
-            permissions: result.permissions,
-        }),
-    ))
+    match result {
+        LoginResult::Authenticated {
+            user_id,
+            business_id,
+            full_name,
+            business_name,
+            permissions,
+            tokens,
+        } => {
+            let jar = jar
+                .add(build_access_cookie(&tokens.access_token))
+                .add(build_refresh_cookie(&tokens.refresh_token));
+            Ok((
+                jar,
+                Json(LoginResponseBody::Authenticated {
+                    user_id,
+                    full_name,
+                    business_id,
+                    business_name,
+                    permissions,
+                }),
+            )
+                .into_response())
+        }
+        LoginResult::BusinessSelectionRequired { .. } => Err(app::error::AppError::Internal(
+            "register returned unexpected BusinessSelectionRequired".into(),
+        )
+        .into()),
+    }
 }

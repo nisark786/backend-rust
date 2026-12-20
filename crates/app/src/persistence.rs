@@ -8,8 +8,8 @@
 use std::future::Future;
 
 use domain::auth::{
-    AuthEvent, RegistrationInput, RegistrationOutput, RotateInput, RotateOutput, SessionInput,
-    SessionOutput,
+    AuthEvent, ConsumeChallengeOutput, RegistrationInput, RegistrationOutput, RotateInput,
+    RotateOutput, SelectionChallengeInput, SessionInput, SessionOutput,
 };
 
 use crate::error::AppError;
@@ -51,4 +51,21 @@ pub trait RotateRefreshPersistence: Send + Sync {
 /// calling operation.
 pub trait AuthEventLogger: Send + Sync {
     fn log_event(&self, event: AuthEvent) -> impl Future<Output = Result<(), AppError>> + Send;
+}
+
+/// Issues and atomically consumes single-use business selection challenges stored
+/// in the `selection_challenges` table (no RLS, no tenant context required).
+pub trait SelectionChallengePersistence: Send + Sync {
+    /// Inserts a new challenge row. Also deletes expired challenges for the user (cleanup).
+    fn issue_challenge(
+        &self,
+        input: SelectionChallengeInput,
+    ) -> impl Future<Output = Result<(), AppError>> + Send;
+
+    /// Atomically marks the challenge consumed via UPDATE CTE.
+    /// Returns `None` if the challenge is expired, already consumed, or not found.
+    fn consume_challenge(
+        &self,
+        challenge_hash: &str,
+    ) -> impl Future<Output = Result<Option<ConsumeChallengeOutput>, AppError>> + Send;
 }

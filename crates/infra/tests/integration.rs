@@ -194,7 +194,10 @@ async fn rls_memberships_user_context_does_not_expose_other_users() {
             .expect("query");
     tx.commit().await.expect("commit");
 
-    assert_eq!(count, 0, "user_a context must not expose user_b's memberships");
+    assert_eq!(
+        count, 0,
+        "user_a context must not expose user_b's memberships"
+    );
 }
 
 #[tokio::test]
@@ -403,12 +406,11 @@ async fn rls_audit_logs_select_scoped_to_tenant() {
 
     // With biz_b context, biz_a's logs must be invisible
     let mut tx = begin_with_tenant(&mut conn, biz_b).await;
-    let count: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM audit_logs WHERE business_id = $1")
-            .bind(biz_a)
-            .fetch_one(&mut *tx)
-            .await
-            .expect("query");
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit_logs WHERE business_id = $1")
+        .bind(biz_a)
+        .fetch_one(&mut *tx)
+        .await
+        .expect("query");
     tx.commit().await.expect("commit");
 
     assert_eq!(count, 0, "biz_b context must not expose biz_a's audit logs");

@@ -1,4 +1,4 @@
-//! Authentication use cases: login, refresh, register, identify, logout.
+//! Authentication use cases: login, select_business, refresh, register, logout.
 //!
 //! Depends only on `domain` types and trait-based ports — no framework or DB coupling.
 //! Each use case that requires atomic multi-table persistence delegates to a dedicated
@@ -8,15 +8,16 @@ use std::future::Future;
 
 use chrono::Utc;
 use domain::auth::{
-    AuthClaims, AuthError, BusinessRow, IdentifyBusinessRow, IdentifyResponse, LoginResponse,
-    RefreshResult, RegisterResponse, RegistrationInput, RotateInput, SessionInput, TokenPair,
-    UserRow,
+    AuthClaims, AuthError, BusinessRow, ConsumeChallengeOutput, IdentifyBusinessRow, LoginResult,
+    RefreshResult, RegistrationInput, RotateInput, SelectionChallengeInput, SessionInput,
+    TokenPair, UserRow,
 };
 use uuid::Uuid;
 
 use crate::error::AppError;
 use crate::persistence::{
     AuthEventLogger, CreateSessionPersistence, RegisterPersistence, RotateRefreshPersistence,
+    SelectionChallengePersistence,
 };
 
 // ---------------------------------------------------------------------------
@@ -43,6 +44,11 @@ pub trait UserRepository: Send + Sync {
     fn find_by_phone(
         &self,
         phone: &str,
+    ) -> impl Future<Output = Result<Option<UserRow>, AppError>> + Send;
+
+    fn find_by_id(
+        &self,
+        id: Uuid,
     ) -> impl Future<Output = Result<Option<UserRow>, AppError>> + Send;
 
     fn find_business(
@@ -81,7 +87,7 @@ pub trait RefreshTokenLookup: Send + Sync {
 // AuthService — composes all ports
 // ---------------------------------------------------------------------------
 
-pub struct AuthService<U, REG, CS, ROT, REV, PH, TS, RTS, AEL>
+pub struct AuthService<U, REG, CS, ROT, REV, PH, TS, RTS, AEL, SCP>
 where
     U: UserRepository,
     REG: RegisterPersistence,
@@ -92,6 +98,7 @@ where
     TS: TokenService,
     RTS: RefreshTokenService,
     AEL: AuthEventLogger,
+    SCP: SelectionChallengePersistence,
 {
     pub users: U,
     pub reg_persistence: REG,
@@ -102,10 +109,12 @@ where
     pub token_service: TS,
     pub refresh_token_service: RTS,
     pub auth_event_logger: AEL,
+    pub selection_challenge_persistence: SCP,
     pub refresh_token_ttl: chrono::Duration,
 }
 
-impl<U, REG, CS, ROT, REV, PH, TS, RTS, AEL> AuthService<U, REG, CS, ROT, REV, PH, TS, RTS, AEL>
+impl<U, REG, CS, ROT, REV, PH, TS, RTS, AEL, SCP>
+    AuthService<U, REG, CS, ROT, REV, PH, TS, RTS, AEL, SCP>
 where
     U: UserRepository,
     REG: RegisterPersistence,
@@ -116,18 +125,19 @@ where
     TS: TokenService,
     RTS: RefreshTokenService,
     AEL: AuthEventLogger,
+    SCP: SelectionChallengePersistence,
 {
-    /// Verify user identity and create an authenticated session.
+    /// Verify user identity and return either an authenticated session (single business)
+    /// or a business selection challenge (multiple businesses).
     ///
-    /// Password verification, business status check, and all membership/session
-    /// persistence happen in this call. The session INSERT and tenant audit log
-    /// are written atomically inside `session_persistence.create_session`.
+    /// For single-business users, session creation is atomic inside
+    /// `session_persistence.create_session`. For multi-business users, a challenge is
+    /// issued that the client must present to `POST /auth/select-business`.
     pub async fn login(
         &self,
         phone_number: &domain::rbac::PhoneNumber,
         password: &str,
-        business_id: Uuid,
-    ) -> Result<LoginResponse, AppError> {
+    ) -> Result<LoginResult, AppError> {
         let user = self
             .users
             .find_by_phone(phone_number.as_str())
@@ -142,62 +152,115 @@ where
             return Err(AuthError::InactiveUser.into());
         }
 
+        let businesses = self.users.list_user_businesses(user.id).await?;
+
+        if businesses.is_empty() {
+            return Err(AuthError::MembershipNotFound.into());
+        }
+
+        if businesses.len() == 1 {
+            let biz = &businesses[0];
+            let result = self
+                .create_authenticated_session(user.id, biz.id, &user.full_name, &biz.name)
+                .await?;
+
+            let _ = self
+                .auth_event_logger
+                .log_event(domain::auth::AuthEvent {
+                    event_type: "auth.login".to_string(),
+                    phone_number: Some(phone_number.as_str().to_string()),
+                    user_id: Some(user.id),
+                    metadata: serde_json::json!({}),
+                })
+                .await;
+
+            return Ok(result);
+        }
+
+        // Multiple businesses — issue a selection challenge
+        let raw_challenge = self.refresh_token_service.generate();
+        let challenge_hash = self.refresh_token_service.hash(&raw_challenge);
+        let now = Utc::now();
+
+        self.selection_challenge_persistence
+            .issue_challenge(SelectionChallengeInput {
+                user_id: user.id,
+                challenge_hash,
+                expires_at: now + chrono::Duration::minutes(5),
+            })
+            .await?;
+
+        let _ = self
+            .auth_event_logger
+            .log_event(domain::auth::AuthEvent {
+                event_type: "auth.login.challenge_issued".to_string(),
+                phone_number: Some(phone_number.as_str().to_string()),
+                user_id: Some(user.id),
+                metadata: serde_json::json!({ "business_count": businesses.len() }),
+            })
+            .await;
+
+        Ok(LoginResult::BusinessSelectionRequired {
+            challenge_token: raw_challenge,
+            expires_in: 300,
+            businesses,
+        })
+    }
+
+    /// Consume a selection challenge and create an authenticated session in the
+    /// chosen business. The challenge is single-use; concurrent attempts are safe
+    /// because the UPDATE CTE in infra is atomic.
+    pub async fn select_business(
+        &self,
+        challenge_token: &str,
+        business_id: Uuid,
+    ) -> Result<LoginResult, AppError> {
+        let challenge_hash = self.refresh_token_service.hash(challenge_token);
+
+        let consumed: ConsumeChallengeOutput = self
+            .selection_challenge_persistence
+            .consume_challenge(&challenge_hash)
+            .await?
+            .ok_or(AuthError::ChallengeInvalid)?;
+
+        let user = self
+            .users
+            .find_by_id(consumed.user_id)
+            .await?
+            .ok_or_else(|| {
+                AppError::Internal("user not found after challenge consumption".into())
+            })?;
+
         let business = self
             .users
             .find_business(business_id)
             .await?
-            .ok_or(AuthError::InvalidCredentials)?;
+            .ok_or(AuthError::MembershipNotFound)?;
 
         if !business.is_active {
             return Err(AuthError::InactiveBusiness.into());
         }
 
-        let now = Utc::now();
-        let raw_refresh = self.refresh_token_service.generate();
-        let token_hash = self.refresh_token_service.hash(&raw_refresh);
-        let family_id = Uuid::new_v4();
-
-        let session_out = self
-            .session_persistence
-            .create_session(SessionInput {
-                user_id: user.id,
+        let result = self
+            .create_authenticated_session(
+                consumed.user_id,
                 business_id,
-                token_hash,
-                family_id,
-                expires_at: now + self.refresh_token_ttl,
-            })
+                &user.full_name,
+                &business.name,
+            )
             .await?;
-
-        let claims = AuthClaims {
-            sub: user.id,
-            business_id,
-            membership_id: session_out.membership_id,
-            auth_version: session_out.auth_version,
-            exp: (now + chrono::Duration::minutes(15)).timestamp(),
-            iat: now.timestamp(),
-        };
-        let access_token = self.token_service.issue_access_token(&claims)?;
 
         let _ = self
             .auth_event_logger
             .log_event(domain::auth::AuthEvent {
-                event_type: "auth.login".to_string(),
-                phone_number: Some(phone_number.as_str().to_string()),
-                user_id: Some(user.id),
-                metadata: serde_json::json!({}),
+                event_type: "auth.select_business".to_string(),
+                phone_number: None,
+                user_id: Some(consumed.user_id),
+                metadata: serde_json::json!({ "business_id": business_id }),
             })
             .await;
 
-        Ok(LoginResponse {
-            user_id: user.id,
-            business_id,
-            full_name: user.full_name,
-            permissions: session_out.permissions,
-            tokens: TokenPair {
-                access_token,
-                refresh_token: raw_refresh,
-            },
-        })
+        Ok(result)
     }
 
     /// Atomically rotate a refresh token and issue a new access token.
@@ -293,7 +356,7 @@ where
         password: &str,
         full_name: &str,
         business_name: &str,
-    ) -> Result<RegisterResponse, AppError> {
+    ) -> Result<LoginResult, AppError> {
         if password.chars().count() < 8 {
             return Err(AuthError::WeakPassword.into());
         }
@@ -338,55 +401,16 @@ where
             })
             .await;
 
-        Ok(RegisterResponse {
+        Ok(LoginResult::Authenticated {
             user_id: reg_out.user_id,
             business_id: reg_out.business_id,
             full_name: full_name.to_string(),
+            business_name: business_name.to_string(),
             permissions: reg_out.permissions,
             tokens: TokenPair {
                 access_token,
                 refresh_token: raw_refresh,
             },
-        })
-    }
-
-    /// Identify a user and list their businesses. Used by the legacy identify endpoint
-    /// (removed in Batch 0B). Logs to auth_events (no tenant context required).
-    pub async fn identify(
-        &self,
-        phone_number: &domain::rbac::PhoneNumber,
-        password: &str,
-    ) -> Result<IdentifyResponse, AppError> {
-        let user = self
-            .users
-            .find_by_phone(phone_number.as_str())
-            .await?
-            .ok_or(AuthError::InvalidCredentials)?;
-
-        if !self.password_hasher.verify(password, &user.password_hash)? {
-            return Err(AuthError::InvalidCredentials.into());
-        }
-
-        if !user.is_active {
-            return Err(AuthError::InactiveUser.into());
-        }
-
-        let businesses = self.users.list_user_businesses(user.id).await?;
-
-        let _ = self
-            .auth_event_logger
-            .log_event(domain::auth::AuthEvent {
-                event_type: "auth.identify".to_string(),
-                phone_number: Some(phone_number.as_str().to_string()),
-                user_id: Some(user.id),
-                metadata: serde_json::json!({}),
-            })
-            .await;
-
-        Ok(IdentifyResponse {
-            user_id: user.id,
-            full_name: user.full_name,
-            businesses,
         })
     }
 
@@ -412,5 +436,55 @@ where
         }
 
         Ok(())
+    }
+
+    // ---------------------------------------------------------------------------
+    // Private helpers
+    // ---------------------------------------------------------------------------
+
+    async fn create_authenticated_session(
+        &self,
+        user_id: Uuid,
+        business_id: Uuid,
+        full_name: &str,
+        business_name: &str,
+    ) -> Result<LoginResult, AppError> {
+        let now = Utc::now();
+        let raw_refresh = self.refresh_token_service.generate();
+        let token_hash = self.refresh_token_service.hash(&raw_refresh);
+        let family_id = Uuid::new_v4();
+
+        let session_out = self
+            .session_persistence
+            .create_session(SessionInput {
+                user_id,
+                business_id,
+                token_hash,
+                family_id,
+                expires_at: now + self.refresh_token_ttl,
+            })
+            .await?;
+
+        let claims = AuthClaims {
+            sub: user_id,
+            business_id,
+            membership_id: session_out.membership_id,
+            auth_version: session_out.auth_version,
+            exp: (now + chrono::Duration::minutes(15)).timestamp(),
+            iat: now.timestamp(),
+        };
+        let access_token = self.token_service.issue_access_token(&claims)?;
+
+        Ok(LoginResult::Authenticated {
+            user_id,
+            business_id,
+            full_name: full_name.to_string(),
+            business_name: business_name.to_string(),
+            permissions: session_out.permissions,
+            tokens: TokenPair {
+                access_token,
+                refresh_token: raw_refresh,
+            },
+        })
     }
 }

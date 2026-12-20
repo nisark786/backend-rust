@@ -24,20 +24,24 @@ pub struct TokenPair {
     pub refresh_token: String,
 }
 
+/// Discriminated result returned by `AuthService::login` and `AuthService::select_business`.
 #[derive(Debug, Clone)]
-pub struct LoginRequest {
-    pub phone_number: PhoneNumber,
-    pub password: String,
-    pub business_id: Uuid,
-}
-
-#[derive(Debug, Clone)]
-pub struct LoginResponse {
-    pub user_id: Uuid,
-    pub business_id: Uuid,
-    pub full_name: String,
-    pub permissions: Vec<String>,
-    pub tokens: TokenPair,
+pub enum LoginResult {
+    Authenticated {
+        user_id: Uuid,
+        business_id: Uuid,
+        full_name: String,
+        business_name: String,
+        permissions: Vec<String>,
+        tokens: TokenPair,
+    },
+    BusinessSelectionRequired {
+        /// Hex encoding of 32 raw random bytes. Client presents this in `POST /auth/select-business`.
+        challenge_token: String,
+        /// Seconds until the challenge expires (300 = 5 minutes).
+        expires_in: u32,
+        businesses: Vec<IdentifyBusinessRow>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -109,13 +113,6 @@ pub struct IdentifyBusinessRow {
     pub name: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
-pub struct IdentifyResponse {
-    pub user_id: Uuid,
-    pub full_name: String,
-    pub businesses: Vec<IdentifyBusinessRow>,
-}
-
 #[derive(Debug, Clone)]
 pub struct RegisterRequest {
     pub phone_number: PhoneNumber,
@@ -124,13 +121,19 @@ pub struct RegisterRequest {
     pub business_name: String,
 }
 
+/// Input for the atomic selection challenge persistence operation.
 #[derive(Debug, Clone)]
-pub struct RegisterResponse {
+pub struct SelectionChallengeInput {
     pub user_id: Uuid,
-    pub business_id: Uuid,
-    pub full_name: String,
-    pub permissions: Vec<String>,
-    pub tokens: TokenPair,
+    /// SHA-256 hex hash of the raw challenge token.
+    pub challenge_hash: String,
+    pub expires_at: DateTime<Utc>,
+}
+
+/// Output from atomically consuming a selection challenge.
+#[derive(Debug, Clone)]
+pub struct ConsumeChallengeOutput {
+    pub user_id: Uuid,
 }
 
 /// Input for the atomic registration persistence operation.
@@ -230,4 +233,6 @@ pub enum AuthError {
     PhoneAlreadyRegistered,
     #[error("password must be at least 8 characters")]
     WeakPassword,
+    #[error("selection challenge is invalid, expired, or already used")]
+    ChallengeInvalid,
 }
