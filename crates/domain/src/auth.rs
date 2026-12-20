@@ -133,6 +133,81 @@ pub struct RegisterResponse {
     pub tokens: TokenPair,
 }
 
+/// Input for the atomic registration persistence operation.
+#[derive(Debug, Clone)]
+pub struct RegistrationInput {
+    pub phone_number: String,
+    pub password_hash: String,
+    pub full_name: String,
+    pub business_name: String,
+    /// SHA-256 hex hash of the generated refresh token.
+    pub token_hash: String,
+    pub family_id: Uuid,
+    pub expires_at: DateTime<Utc>,
+}
+
+/// Output from the atomic registration persistence operation.
+#[derive(Debug, Clone)]
+pub struct RegistrationOutput {
+    pub user_id: Uuid,
+    pub business_id: Uuid,
+    pub membership_id: Uuid,
+    pub auth_version: i32,
+    pub is_owner: bool,
+    pub permissions: Vec<String>,
+    pub session_id: Uuid,
+}
+
+/// Input for the atomic session creation persistence operation (post-login).
+#[derive(Debug, Clone)]
+pub struct SessionInput {
+    pub user_id: Uuid,
+    pub business_id: Uuid,
+    /// SHA-256 hex hash of the generated refresh token.
+    pub token_hash: String,
+    pub family_id: Uuid,
+    pub expires_at: DateTime<Utc>,
+}
+
+/// Output from the atomic session creation persistence operation.
+#[derive(Debug, Clone)]
+pub struct SessionOutput {
+    pub membership_id: Uuid,
+    pub auth_version: i32,
+    pub is_owner: bool,
+    pub all_locations: bool,
+    pub permissions: Vec<String>,
+    pub session_id: Uuid,
+}
+
+/// Input for the atomic refresh token rotation persistence operation.
+#[derive(Debug, Clone)]
+pub struct RotateInput {
+    pub old_session_id: Uuid,
+    /// Business context needed to set app.current_business_id before locked UPDATE.
+    pub business_id: Uuid,
+    pub new_token_hash: String,
+    pub new_family_id: Uuid,
+    pub new_expires_at: DateTime<Utc>,
+}
+
+/// Output from the atomic refresh rotation persistence operation.
+#[derive(Debug, Clone)]
+pub struct RotateOutput {
+    pub membership_id: Uuid,
+    pub auth_version: i32,
+    pub new_session_id: Uuid,
+}
+
+/// A global authentication event written to auth_events (no RLS).
+#[derive(Debug, Clone)]
+pub struct AuthEvent {
+    pub event_type: String,
+    pub phone_number: Option<String>,
+    pub user_id: Option<Uuid>,
+    pub metadata: serde_json::Value,
+}
+
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum AuthError {
     #[error("invalid credentials")]

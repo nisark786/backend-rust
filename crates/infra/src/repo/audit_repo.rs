@@ -1,33 +1,33 @@
-//! PostgreSQL append-only audit logger.
+//! Authentication event logger for the global auth_events table (no RLS).
 
-use app::auth::AuditLogger;
 use app::error::AppError;
-use domain::auth::AuditEntry;
+use app::persistence::AuthEventLogger;
+use domain::auth::AuthEvent;
 use sqlx::PgPool;
 
+/// Writes pre-auth and session management events to auth_events.
+/// No tenant context required. Failures are non-fatal (callers use `let _ = ...`).
 #[derive(Clone)]
-pub struct PgAuditLogger {
+pub struct PgAuthEventLogger {
     pool: PgPool,
 }
 
-impl PgAuditLogger {
+impl PgAuthEventLogger {
     pub fn new(pool: PgPool) -> Self {
         Self { pool }
     }
 }
 
-impl AuditLogger for PgAuditLogger {
-    async fn log(&self, entry: AuditEntry) -> Result<(), AppError> {
+impl AuthEventLogger for PgAuthEventLogger {
+    async fn log_event(&self, event: AuthEvent) -> Result<(), AppError> {
         sqlx::query(
-            "INSERT INTO audit_logs (business_id, actor_user_id, action, target_type, target_id, metadata)
-             VALUES ($1, $2, $3, $4, $5, $6)",
+            "INSERT INTO auth_events (event_type, phone_number, user_id, metadata)
+             VALUES ($1, $2, $3, $4)",
         )
-        .bind(entry.business_id)
-        .bind(entry.actor_user_id)
-        .bind(&entry.action)
-        .bind(&entry.target_type)
-        .bind(entry.target_id)
-        .bind(&entry.metadata)
+        .bind(&event.event_type)
+        .bind(&event.phone_number)
+        .bind(event.user_id)
+        .bind(&event.metadata)
         .execute(&self.pool)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;

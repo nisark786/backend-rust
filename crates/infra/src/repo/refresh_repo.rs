@@ -1,40 +1,25 @@
-//! PostgreSQL repository for refresh token sessions.
+//! PostgreSQL refresh token lookup and family revocation.
 
-use app::auth::RefreshTokenRepository;
+use app::auth::RefreshTokenLookup;
 use app::error::AppError;
-use domain::auth::{NewRefreshSession, RefreshSessionRow};
+use domain::auth::RefreshSessionRow;
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
 #[derive(Clone)]
-pub struct PgRefreshTokenRepository {
+pub struct PgRefreshTokenLookup {
     pool: PgPool,
 }
 
-impl PgRefreshTokenRepository {
+impl PgRefreshTokenLookup {
     pub fn new(pool: PgPool) -> Self {
         Self { pool }
     }
 }
 
-impl RefreshTokenRepository for PgRefreshTokenRepository {
-    async fn store(&self, session: NewRefreshSession) -> Result<(), AppError> {
-        sqlx::query(
-            "INSERT INTO refresh_sessions (user_id, business_id, family_id, token_hash, expires_at)
-             VALUES ($1, $2, $3, $4, $5)",
-        )
-        .bind(session.user_id)
-        .bind(session.business_id)
-        .bind(session.family_id)
-        .bind(&session.token_hash)
-        .bind(session.expires_at)
-        .execute(&self.pool)
-        .await
-        .map_err(|e| AppError::Database(e.to_string()))?;
-
-        Ok(())
-    }
-
+impl RefreshTokenLookup for PgRefreshTokenLookup {
+    /// Find a session by its token hash. Uses the permissive refresh_read SELECT
+    /// policy — no tenant context required. App code always supplies WHERE token_hash = $1.
     async fn find_by_hash(&self, token_hash: &str) -> Result<Option<RefreshSessionRow>, AppError> {
         let row = sqlx::query(
             "SELECT id, user_id, business_id, family_id, token_hash,
@@ -59,48 +44,34 @@ impl RefreshTokenRepository for PgRefreshTokenRepository {
         }))
     }
 
-    async fn revoke_family(&self, family_id: Uuid) -> Result<(), AppError> {
-        sqlx::query(
-            "UPDATE refresh_sessions
-             SET revoked_at = now()
-             WHERE family_id = $1 AND revoked_at IS NULL",
-        )
-        .bind(family_id)
-        .execute(&self.pool)
-        .await
-        .map_err(|e| AppError::Database(e.to_string()))?;
-
-        Ok(())
-    }
-
-    async fn replace(&self, old_id: Uuid, new_session: NewRefreshSession) -> Result<(), AppError> {
+    /// Revoke all tokens in a family. Sets app.current_business_id inside a
+    /// transaction so the refresh_update RLS policy is satisfied. The user_id
+    /// filter prevents cross-user revocation.
+    async fn revoke_family(
+        &self,
+        family_id: Uuid,
+        user_id: Uuid,
+        business_id: Uuid,
+    ) -> Result<(), AppError> {
         let mut tx = self
             .pool
             .begin()
             .await
             .map_err(|e| AppError::Database(e.to_string()))?;
 
-        let new_id: Uuid = sqlx::query_scalar(
-            "INSERT INTO refresh_sessions (user_id, business_id, family_id, token_hash, expires_at)
-             VALUES ($1, $2, $3, $4, $5)
-             RETURNING id",
-        )
-        .bind(new_session.user_id)
-        .bind(new_session.business_id)
-        .bind(new_session.family_id)
-        .bind(&new_session.token_hash)
-        .bind(new_session.expires_at)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(|e| AppError::Database(e.to_string()))?;
+        sqlx::query("SELECT set_config('app.current_business_id', $1, true)")
+            .bind(business_id.to_string())
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
 
         sqlx::query(
             "UPDATE refresh_sessions
-             SET revoked_at = now(), replaced_by_id = $1
-             WHERE id = $2",
+             SET revoked_at = now()
+             WHERE family_id = $1 AND user_id = $2 AND revoked_at IS NULL",
         )
-        .bind(new_id)
-        .bind(old_id)
+        .bind(family_id)
+        .bind(user_id)
         .execute(&mut *tx)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;

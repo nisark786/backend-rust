@@ -5,7 +5,7 @@ use axum::Json;
 use axum::extract::State;
 use axum_extra::extract::CookieJar;
 use axum_extra::extract::cookie::{Cookie, SameSite};
-use domain::auth::{IdentifyResponse, LoginRequest, RegisterRequest};
+use domain::auth::IdentifyResponse;
 use domain::rbac::PhoneNumber;
 use serde::{Deserialize, Serialize};
 use time::Duration;
@@ -57,21 +57,25 @@ fn build_auth_service(
     state: &AppState,
 ) -> AuthService<
     impl app::auth::UserRepository + '_,
-    impl app::auth::PolicyRepository + '_,
-    impl app::auth::RefreshTokenRepository + '_,
-    impl app::auth::AuditLogger + '_,
+    impl app::persistence::RegisterPersistence + '_,
+    impl app::persistence::CreateSessionPersistence + '_,
+    impl app::persistence::RotateRefreshPersistence + '_,
+    impl app::auth::RefreshTokenLookup + '_,
     impl app::auth::PasswordHasher + '_,
     impl app::auth::TokenService + '_,
     impl app::auth::RefreshTokenService + '_,
+    impl app::persistence::AuthEventLogger + '_,
 > {
     AuthService {
         users: state.user_repo.clone(),
-        policies: state.policy_repo.clone(),
-        refresh_repo: state.refresh_repo.clone(),
-        audit: state.audit_logger.clone(),
+        reg_persistence: state.reg_persistence.clone(),
+        session_persistence: state.session_persistence.clone(),
+        rotate_persistence: state.rotate_persistence.clone(),
+        refresh_lookup: state.refresh_lookup.clone(),
         password_hasher: state.password_hasher.clone(),
         token_service: state.jwt_service.clone(),
         refresh_token_service: state.refresh_token_service.clone(),
+        auth_event_logger: state.auth_event_logger.clone(),
         refresh_token_ttl: chrono::Duration::days(7),
     }
 }
@@ -85,7 +89,7 @@ fn is_production() -> bool {
 fn build_access_cookie(token: &str) -> Cookie<'static> {
     let mut builder = Cookie::build(("access_token", token.to_string()))
         .http_only(true)
-        .same_site(SameSite::Lax)
+        .same_site(SameSite::Strict)
         .path("/")
         .max_age(Duration::minutes(15));
     if is_production() {
@@ -97,7 +101,7 @@ fn build_access_cookie(token: &str) -> Cookie<'static> {
 fn build_refresh_cookie(token: &str) -> Cookie<'static> {
     let mut builder = Cookie::build(("refresh_token", token.to_string()))
         .http_only(true)
-        .same_site(SameSite::Lax)
+        .same_site(SameSite::Strict)
         .path("/auth")
         .max_age(Duration::days(7));
     if is_production() {
@@ -109,7 +113,7 @@ fn build_refresh_cookie(token: &str) -> Cookie<'static> {
 fn build_expired_cookie(name: &str, path: &str) -> Cookie<'static> {
     let mut builder = Cookie::build((name.to_string(), String::new()))
         .http_only(true)
-        .same_site(SameSite::Lax)
+        .same_site(SameSite::Strict)
         .path(path.to_string())
         .max_age(Duration::ZERO);
     if is_production() {
@@ -129,11 +133,7 @@ pub async fn login(
     let auth_service = build_auth_service(&state);
 
     let result = auth_service
-        .login(LoginRequest {
-            phone_number: phone,
-            password: body.password,
-            business_id: body.business_id,
-        })
+        .login(&phone, &body.password, body.business_id)
         .await
         .map_err(ApiError::from)?;
 
@@ -220,12 +220,7 @@ pub async fn register(
     let auth_service = build_auth_service(&state);
 
     let result = auth_service
-        .register(RegisterRequest {
-            phone_number: phone,
-            password: body.password,
-            full_name: body.full_name,
-            business_name: body.business_name,
-        })
+        .register(&phone, &body.password, &body.full_name, &body.business_name)
         .await
         .map_err(ApiError::from)?;
 
