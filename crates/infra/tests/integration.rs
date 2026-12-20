@@ -1013,7 +1013,7 @@ async fn rls_audit_logs_cannot_be_updated_or_deleted_by_runtime() {
 
 fn registration() -> RegistrationInput {
     let suffix = Uuid::new_v4().as_u128() % 1_000_000_000;
-    RegistrationInput {
+    RegistrationInput {deadline:Utc::now()+Duration::days(30),
         phone_number: format!("+919{suffix:09}"),
         password_hash: "fixture".into(),
         full_name: "Registration test".into(),
@@ -1140,7 +1140,7 @@ async fn multi_business_discovery_challenge_and_login_under_runtime_grants() {
     let repo = PgCreateSessionPersistence::new(pool.app.clone());
     let token_hash = Uuid::new_v4().to_string();
     let session = repo
-        .create_session(SessionInput {
+        .create_session(SessionInput {deadline:Utc::now()+Duration::days(30),challenge:None,
             user_id,
             business_id,
             token_hash: token_hash.clone(),

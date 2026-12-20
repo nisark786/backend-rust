@@ -10,6 +10,7 @@ use crate::rbac::PhoneNumber;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuthClaims {
+ pub session_id:Uuid,
     pub sub: Uuid,
     pub business_id: Uuid,
     pub membership_id: Uuid,
@@ -139,6 +140,7 @@ pub struct ConsumeChallengeOutput {
 /// Input for the atomic registration persistence operation.
 #[derive(Debug, Clone)]
 pub struct RegistrationInput {
+ pub deadline: DateTime<Utc>,
     pub phone_number: String,
     pub password_hash: String,
     pub full_name: String,
@@ -164,6 +166,7 @@ pub struct RegistrationOutput {
 /// Input for the atomic session creation persistence operation (post-login).
 #[derive(Debug, Clone)]
 pub struct SessionInput {
+ pub deadline:DateTime<Utc>, pub challenge:Option<String>,
     pub user_id: Uuid,
     pub business_id: Uuid,
     /// SHA-256 hex hash of the generated refresh token.
@@ -210,6 +213,7 @@ pub struct RotateOutput {
 /// target membership and create the new session.
 #[derive(Debug, Clone)]
 pub struct SwitchInput {
+ pub old_session_id:Uuid,
     pub user_id: Uuid,
     pub old_business_id: Uuid,
     pub old_family_id: Uuid,
@@ -222,6 +226,7 @@ pub struct SwitchInput {
 /// Output from the atomic business-switch persistence operation.
 #[derive(Debug, Clone)]
 pub struct SwitchOutput {
+ pub full_name:String,pub business_name:String,
     pub membership_id: Uuid,
     pub auth_version: i32,
     pub new_session_id: Uuid,
@@ -244,6 +249,7 @@ pub struct AuthEvent {
 /// permissions, available businesses).
 #[derive(Debug, Clone, Serialize)]
 pub struct MeResponse {
+ pub allowed_location_ids:Vec<String>,
     pub user_id: Uuid,
     pub full_name: String,
     pub business_id: Uuid,
@@ -258,6 +264,7 @@ pub struct MeResponse {
 
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum AuthError {
+ #[error("{1}")] Field(&'static str,&'static str),
     #[error("invalid credentials")]
     InvalidCredentials,
     #[error("user account is inactive")]

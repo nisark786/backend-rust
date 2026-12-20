@@ -204,6 +204,7 @@ impl SelectionChallengePersistence for MockSelectionChallengePersistence {
         Ok(())
     }
 
+    async fn resolve_challenge(&self,hash:&str)->Result<Option<ConsumeChallengeOutput>,AppError>{self.consume_challenge(hash).await}
     async fn consume_challenge(
         &self,
         _challenge_hash: &str,
@@ -261,7 +262,7 @@ impl TokenService for MockTokenService {
             .strip_prefix("mock-jwt-")
             .and_then(|s| s.parse::<Uuid>().ok())
             .ok_or(AppError::Auth(AuthError::TokenExpired))?;
-        Ok(AuthClaims {
+        Ok(AuthClaims {session_id:Uuid::new_v4(),
             sub,
             business_id: Uuid::new_v4(),
             membership_id: Uuid::new_v4(),
@@ -369,7 +370,7 @@ fn default_rotate_output() -> RotateOutput {
 }
 
 fn default_switch_output() -> SwitchOutput {
-    SwitchOutput {
+    SwitchOutput {full_name:"Test User".into(),business_name:"Beta Ltd".into(),
         membership_id: membership_id(),
         auth_version: 1,
         new_session_id: Uuid::new_v4(),
@@ -417,7 +418,7 @@ fn build_service(
         },
         token_service: MockTokenService,
         refresh_token_service: MockRefreshTokenService,
-        refresh_token_ttl: Duration::days(7),
+access_ttl:Duration::minutes(15),absolute_ttl:Duration::days(30),challenge_ttl:Duration::minutes(5),refresh_token_ttl: Duration::days(7),
     }
 }
 

@@ -26,7 +26,8 @@ impl RotateRefreshPersistence for PgRotateRefreshPersistence {
             .await
             .map_err(|e| AppError::Database(e.to_string()))?;
 
-        // Set tenant context for all RLS-protected queries and inserts
+        super::access::lock(&mut tx,input.new_family_id).await?;
+// Set tenant context for all RLS-protected queries and inserts
         sqlx::query("SELECT set_config('app.current_business_id', $1, true)")
             .bind(input.business_id.to_string())
             .execute(&mut *tx)
@@ -35,12 +36,12 @@ impl RotateRefreshPersistence for PgRotateRefreshPersistence {
 
         // Lock the old session to serialise concurrent rotation attempts
         let old_row = sqlx::query(
-            "SELECT id, user_id, revoked_at, expires_at
+            "SELECT id, user_id, revoked_at, expires_at,coalesce(absolute_deadline,expires_at) AS deadline
              FROM refresh_sessions
-             WHERE id = $1
+             WHERE id = $1 AND family_id=$2
              FOR UPDATE",
         )
-        .bind(input.old_session_id)
+        .bind(input.old_session_id).bind(input.new_family_id)
         .fetch_optional(&mut *tx)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?
@@ -59,37 +60,21 @@ impl RotateRefreshPersistence for PgRotateRefreshPersistence {
 
         let user_id: Uuid = old_row.get("user_id");
 
-        // Validate membership is still active
-        let mem_row = sqlx::query(
-            "SELECT id, is_active, auth_version
-             FROM business_memberships
-             WHERE user_id = $1 AND business_id = $2",
-        )
-        .bind(user_id)
-        .bind(input.business_id)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(|e| AppError::Database(e.to_string()))?
-        .ok_or(AuthError::MembershipNotFound)?;
-
-        if !mem_row.get::<bool, _>("is_active") {
-            return Err(AuthError::InactiveMembership.into());
-        }
-
-        let membership_id: Uuid = mem_row.get("id");
-        let auth_version: i32 = mem_row.get("auth_version");
-
-        let new_session_id: Uuid = sqlx::query_scalar(
+        let deadline:chrono::DateTime<chrono::Utc>=old_row.get("deadline");
+let a=super::access::load(&mut tx,user_id,input.business_id).await?;
+let membership_id=a.id;
+let auth_version=a.version;
+let new_session_id: Uuid = sqlx::query_scalar(
             "INSERT INTO refresh_sessions
-               (user_id, business_id, family_id, token_hash, expires_at)
-             VALUES ($1, $2, $3, $4, $5)
+               (user_id, business_id, family_id, token_hash, expires_at,absolute_deadline)
+             VALUES ($1, $2, $3, $4, LEAST($5::timestamptz,$6),$6)
              RETURNING id",
         )
         .bind(user_id)
         .bind(input.business_id)
         .bind(input.new_family_id)
         .bind(&input.new_token_hash)
-        .bind(input.new_expires_at)
+        .bind(input.new_expires_at).bind(deadline)
         .fetch_one(&mut *tx)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;

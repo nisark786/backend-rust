@@ -36,7 +36,8 @@ impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let (status, code, message) = match &self.0 {
             AppError::Auth(auth_err) => match auth_err {
-                AuthError::InvalidCredentials => (
+                AuthError::Field(_,message)=>(StatusCode::UNPROCESSABLE_ENTITY,"VALIDATION_ERROR",*message),
+AuthError::InvalidCredentials => (
                     StatusCode::UNAUTHORIZED,
                     "INVALID_CREDENTIALS",
                     "Invalid phone number or password.",
@@ -93,15 +94,15 @@ impl IntoResponse for ApiError {
                 ),
             },
             AppError::Database(_) => {
-                tracing::error!(error = %self.0, "database error");
+                tracing::error!("database error");
                 (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "INTERNAL_ERROR",
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "DATABASE_UNAVAILABLE",
                     "An unexpected error occurred.",
                 )
             }
             AppError::Internal(_) => {
-                tracing::error!(error = %self.0, "internal error");
+                tracing::error!("internal error");
                 (
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "INTERNAL_ERROR",
@@ -116,11 +117,13 @@ impl IntoResponse for ApiError {
                 error: ApiErrorDetail {
                     code,
                     message: message.to_string(),
-                    request_id: Uuid::new_v4(),
-                    fields: None,
+                    request_id: crate::guard::request_id(),
+                    fields:match self.0{AppError::Auth(AuthError::Field(key,_))=>Some(HashMap::from([(key.into(),vec![message.into()])])), AppError::Auth(AuthError::PhoneAlreadyRegistered)=>Some(HashMap::from([("phone_number".into(),vec![message.into()])])),AppError::Auth(AuthError::WeakPassword)=>Some(HashMap::from([("password".into(),vec![message.into()])])),_=>None},
                 },
             }),
         )
             .into_response()
     }
 }
+
+pub fn field(key:&'static str,message:&'static str)->ApiError{ApiError(AppError::Auth(AuthError::Field(key,message)))}

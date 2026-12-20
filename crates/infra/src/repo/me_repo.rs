@@ -12,8 +12,7 @@
 //!   The `tenant_isolation` policy does NOT expose other tenants' data
 //!   because no business context is active.
 //!
-//! Direct pool queries (no RLS): users.full_name, businesses.name.
-//! These tables have no RLS; they are queried by exact PK without context.
+
 
 use app::auth::MeRepository;
 use app::error::AppError;
@@ -38,95 +37,20 @@ impl MeRepository for PgMeRepository {
         user_id: Uuid,
         business_id: Uuid,
         membership_id: Uuid,
-        auth_version: i32,
+        session_id:Uuid,auth_version: i32,
     ) -> Result<MeResponse, AppError> {
-        // ----------------------------------------------------------------
-        // Direct pool queries — no RLS on users or businesses tables
-        // ----------------------------------------------------------------
-        let full_name: String = sqlx::query_scalar("SELECT full_name FROM users WHERE id = $1")
-            .bind(user_id)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(|e| AppError::Database(e.to_string()))?
-            .ok_or_else(|| AppError::Internal("user not found".into()))?;
-
-        let business_name: String = sqlx::query_scalar("SELECT name FROM businesses WHERE id = $1")
-            .bind(business_id)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(|e| AppError::Database(e.to_string()))?
-            .ok_or_else(|| AppError::Internal("business not found".into()))?;
-
-        // ----------------------------------------------------------------
-        // Transaction 1 — business context only
-        // Queries: membership, is_owner, permissions
-        // ----------------------------------------------------------------
-        let (all_locations, is_owner, permissions) = {
-            let mut tx = self
-                .pool
-                .begin()
-                .await
-                .map_err(|e| AppError::Database(e.to_string()))?;
-
-            sqlx::query("SELECT set_config('app.current_business_id', $1, true)")
-                .bind(business_id.to_string())
-                .execute(&mut *tx)
-                .await
-                .map_err(|e| AppError::Database(e.to_string()))?;
-
-            let mem_row = sqlx::query(
-                "SELECT all_locations FROM business_memberships
-                 WHERE id = $1 AND business_id = $2 AND is_active = true",
-            )
-            .bind(membership_id)
-            .bind(business_id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(|e| AppError::Database(e.to_string()))?
-            .ok_or(AppError::Auth(AuthError::InactiveMembership))?;
-
-            let all_locations: bool = mem_row.get("all_locations");
-
-            let is_owner: bool = sqlx::query_scalar(
-                "SELECT EXISTS(
-                   SELECT 1 FROM membership_roles mr
-                   JOIN roles r ON r.id = mr.role_id AND r.business_id = mr.business_id
-                   WHERE mr.membership_id = $1 AND mr.business_id = $2 AND r.is_owner = TRUE
-                 )",
-            )
-            .bind(membership_id)
-            .bind(business_id)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(|e| AppError::Database(e.to_string()))?;
-
-            let permissions: Vec<String> = sqlx::query_scalar(
-                "SELECT DISTINCT rp.permission_key
-                 FROM membership_roles mr
-                 JOIN role_permissions rp
-                   ON rp.role_id = mr.role_id AND rp.business_id = mr.business_id
-                 WHERE mr.membership_id = $1 AND mr.business_id = $2",
-            )
-            .bind(membership_id)
-            .bind(business_id)
-            .fetch_all(&mut *tx)
-            .await
-            .map_err(|e| AppError::Database(e.to_string()))?;
-
-            tx.commit()
-                .await
-                .map_err(|e| AppError::Database(e.to_string()))?;
-
-            (all_locations, is_owner, permissions)
-        };
-
-        // ----------------------------------------------------------------
-        // Transaction 2 — user context only
-        // Queries: available businesses for this user
-        // The user_businesses_select policy fires here because no
-        // business context is active in this transaction.
-        // ----------------------------------------------------------------
-        let businesses = {
+use super::access::{db,tenant,load};
+let a={
+let mut tx=self.pool.begin().await.map_err(db)?;
+tenant(&mut tx,business_id).await?;
+let valid:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM refresh_sessions WHERE id=Result<MeResponse, AppError> { AND user_id=$2 AND business_id=$3 AND revoked_at IS NULL AND expires_at>clock_timestamp())").bind(session_id).bind(user_id).bind(business_id).fetch_one(&mut *tx).await.map_err(db)?;
+if !valid{return Err(AuthError::TokenRevoked.into())}
+let a=load(&mut tx,user_id,business_id).await?;
+if a.id!=membership_id||a.version!=auth_version{return Err(AuthError::TokenRevoked.into())}
+tx.commit().await.map_err(db)?;
+a
+};
+let businesses = {
             let mut tx = self
                 .pool
                 .begin()
@@ -164,17 +88,6 @@ impl MeRepository for PgMeRepository {
                 .collect::<Vec<_>>()
         };
 
-        Ok(MeResponse {
-            user_id,
-            full_name,
-            business_id,
-            business_name,
-            membership_id,
-            auth_version,
-            is_owner,
-            all_locations,
-            permissions,
-            businesses,
-        })
+        Ok(MeResponse{user_id,business_id,full_name:a.full_name,business_name:a.business_name,membership_id,auth_version,is_owner:a.owner,all_locations:a.all,allowed_location_ids:a.locations,permissions:a.permissions,businesses})
     }
 }
