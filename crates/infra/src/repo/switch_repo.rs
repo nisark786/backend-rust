@@ -1,4 +1,4 @@
-//! Atomic business-switch persistence: revoke old refresh family under old context,
+//! Atomic business-switch persistence: revoke old refresh session under old context,
 //! validate target membership and create new session under new context — one transaction.
 
 use app::error::AppError;
@@ -45,6 +45,9 @@ RETURNING coalesce(absolute_deadline,expires_at)",
         .await
         .map_err(db)?
         .ok_or(AuthError::TokenRevoked)?;
+        if deadline <= chrono::Utc::now() {
+            return Err(AuthError::TokenExpired.into());
+        }
         tenant(&mut tx, input.new_business_id).await?;
         let a = load(&mut tx, input.user_id, input.new_business_id).await?;
         let new_session_id: Uuid = sqlx::query_scalar(

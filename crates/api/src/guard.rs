@@ -123,3 +123,20 @@ pub async fn protect(State(state): State<AppState>, req: Request, next: Next) ->
     }
     response
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn credential_limits_do_not_block_logout_or_unrelated_peers() {
+        let limits = Limits::default();
+        let ip = IpAddr::from([127, 0, 0, 1]);
+        for _ in 0..20 {
+            assert!(limits.allow(ip, true));
+        }
+        assert!(!limits.allow(ip, true));
+        assert!(limits.allow(ip, false));
+        assert!(limits.allow(IpAddr::from([127, 0, 0, 2]), true));
+    }
+}

@@ -158,18 +158,29 @@ where
         phone_number: &domain::rbac::PhoneNumber,
         password: &str,
     ) -> Result<LoginResult, AppError> {
-        let user = self
-            .users
-            .find_by_phone(phone_number.as_str())
-            .await?
-            .ok_or(AuthError::InvalidCredentials)?;
-
+        let candidate = self.users.find_by_phone(phone_number.as_str()).await?;
         let hasher = self.password_hasher.clone();
         let secret = password.to_owned();
-        let encoded = user.password_hash.clone();
-        if !password_work(move || hasher.verify(&secret, &encoded)).await? {
+        let encoded = candidate.as_ref().map(|u| u.password_hash.clone());
+        let matched = password_work(move || match encoded {
+            Some(hash) => hasher.verify(&secret, &hash),
+            // An unknown account still incurs the configured password workload.
+            None => hasher.hash(&secret).map(|_| false),
+        })
+        .await?;
+        if !matched {
+            let _ = self
+                .auth_event_logger
+                .log_event(domain::auth::AuthEvent {
+                    event_type: "auth.login_failed".into(),
+                    phone_number: None,
+                    user_id: candidate.as_ref().map(|u| u.id),
+                    metadata: serde_json::json!({}),
+                })
+                .await;
             return Err(AuthError::InvalidCredentials.into());
         }
+        let user = candidate.ok_or(AuthError::InvalidCredentials)?;
 
         if !user.is_active {
             return Err(AuthError::InactiveUser.into());

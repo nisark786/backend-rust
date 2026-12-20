@@ -1249,36 +1249,70 @@ async fn live_session_rechecks_policy_scope_version_and_status() {
     use infra::repo::me_repo::PgMeRepository;
     let pool = connect().await;
     let r = PgRegistrationPersistence::new(pool.app.clone())
-        .create_registration(registration()).await.unwrap();
+        .create_registration(registration())
+        .await
+        .unwrap();
     let repo = PgMeRepository::new(pool.app);
-    let read = |v| repo.get_me(r.user_id,r.business_id,r.membership_id,r.session_id,v);
+    let read = |v| repo.get_me(r.user_id, r.business_id, r.membership_id, r.session_id, v);
     let original = read(r.auth_version).await.unwrap();
     assert!(original.is_owner);
     let key = &original.permissions[0];
     sqlx::query("INSERT INTO membership_permission_overrides(business_id,membership_id,permission_key,effect,reason) VALUES ($1,$2,$3,'deny','test')")
         .bind(r.business_id).bind(r.membership_id).bind(key).execute(&pool.admin).await.unwrap();
-    assert!(matches!(read(r.auth_version).await,Err(AppError::Auth(AuthError::TokenRevoked))));
-    let loc:Uuid=sqlx::query_scalar("INSERT INTO locations(business_id,name,kind) VALUES ($1,'Depot','godown') RETURNING id")
-        .bind(r.business_id).fetch_one(&pool.admin).await.unwrap();
+    assert!(matches!(
+        read(r.auth_version).await,
+        Err(AppError::Auth(AuthError::TokenRevoked))
+    ));
+    let loc: Uuid = sqlx::query_scalar(
+        "INSERT INTO locations(business_id,name,kind) VALUES ($1,'Depot','godown') RETURNING id",
+    )
+    .bind(r.business_id)
+    .fetch_one(&pool.admin)
+    .await
+    .unwrap();
     sqlx::query("UPDATE business_memberships SET all_locations=false WHERE id=$1")
-        .bind(r.membership_id).execute(&pool.admin).await.unwrap();
-    sqlx::query("INSERT INTO membership_locations(business_id,membership_id,location_id) VALUES ($1,$2,$3)")
-        .bind(r.business_id).bind(r.membership_id).bind(loc).execute(&pool.admin).await.unwrap();
-    let v:i32=sqlx::query_scalar("SELECT auth_version FROM business_memberships WHERE id=$1")
-        .bind(r.membership_id).fetch_one(&pool.admin).await.unwrap();
-    let current=read(v).await.unwrap();
+        .bind(r.membership_id)
+        .execute(&pool.admin)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO membership_locations(business_id,membership_id,location_id) VALUES ($1,$2,$3)",
+    )
+    .bind(r.business_id)
+    .bind(r.membership_id)
+    .bind(loc)
+    .execute(&pool.admin)
+    .await
+    .unwrap();
+    let v: i32 = sqlx::query_scalar("SELECT auth_version FROM business_memberships WHERE id=$1")
+        .bind(r.membership_id)
+        .fetch_one(&pool.admin)
+        .await
+        .unwrap();
+    let current = read(v).await.unwrap();
     assert!(!current.permissions.contains(key));
     assert!(!current.all_locations);
-    assert_eq!(current.allowed_location_ids,vec![loc.to_string()]);
-    for (table,id,error) in [
-        ("users",r.user_id,AuthError::InactiveUser),
-        ("businesses",r.business_id,AuthError::InactiveBusiness),
-        ("business_memberships",r.membership_id,AuthError::InactiveMembership)
+    assert_eq!(current.allowed_location_ids, vec![loc.to_string()]);
+    for (table, id, error) in [
+        ("users", r.user_id, AuthError::InactiveUser),
+        ("businesses", r.business_id, AuthError::InactiveBusiness),
+        (
+            "business_memberships",
+            r.membership_id,
+            AuthError::InactiveMembership,
+        ),
     ] {
-        for active in [false,true] {
-            sqlx::query(&format!("UPDATE {table} SET is_active=$1 WHERE id=$2")).bind(active).bind(id).execute(&pool.admin).await.unwrap();
+        for active in [false, true] {
+            sqlx::query(&format!("UPDATE {table} SET is_active=$1 WHERE id=$2"))
+                .bind(active)
+                .bind(id)
+                .execute(&pool.admin)
+                .await
+                .unwrap();
             if !active {
-                assert!(matches!(read(v).await,Err(AppError::Auth(e)) if std::mem::discriminant(&e)==std::mem::discriminant(&error)));
+                assert!(
+                    matches!(read(v).await,Err(AppError::Auth(e)) if std::mem::discriminant(&e)==std::mem::discriminant(&error))
+                );
             }
         }
     }
@@ -1289,23 +1323,93 @@ async fn failed_switch_rolls_back_and_logout_follows_successor() {
     use app::persistence::SwitchBusinessPersistence;
     use domain::auth::SwitchInput;
     use infra::repo::switch_repo::PgSwitchBusinessRepository;
-    let pool=connect().await;
-    let input=registration();
-    let r=PgRegistrationPersistence::new(pool.app.clone()).create_registration(input.clone()).await.unwrap();
-    let (_,target,_)=seed_tenant(&pool.admin).await;
-    let repo=PgSwitchBusinessRepository::new(pool.app.clone());
-    let switch=|| repo.switch_business(SwitchInput {
-        old_session_id:r.session_id,user_id:r.user_id,old_business_id:r.business_id,
-        old_family_id:input.family_id,new_business_id:target,new_family_id:input.family_id,
-        new_token_hash:Uuid::new_v4().to_string(),new_expires_at:input.deadline+Duration::days(10)
-    });
-    assert!(matches!(switch().await,Err(AppError::Auth(AuthError::MembershipNotFound))));
-    sqlx::query("INSERT INTO business_memberships(user_id,business_id) VALUES ($1,$2)").bind(r.user_id).bind(target).execute(&pool.admin).await.unwrap();
-    let (a,b)=tokio::join!(switch(),switch());
-    assert_ne!(a.is_ok(),b.is_ok(),"{a:?} {b:?}");
+    let pool = connect().await;
+    let input = registration();
+    let r = PgRegistrationPersistence::new(pool.app.clone())
+        .create_registration(input.clone())
+        .await
+        .unwrap();
+    let (_, target, _) = seed_tenant(&pool.admin).await;
+    let repo = PgSwitchBusinessRepository::new(pool.app.clone());
+    let switch = || {
+        repo.switch_business(SwitchInput {
+            old_session_id: r.session_id,
+            user_id: r.user_id,
+            old_business_id: r.business_id,
+            old_family_id: input.family_id,
+            new_business_id: target,
+            new_family_id: input.family_id,
+            new_token_hash: Uuid::new_v4().to_string(),
+            new_expires_at: input.deadline + Duration::days(10),
+        })
+    };
+    assert!(matches!(
+        switch().await,
+        Err(AppError::Auth(AuthError::MembershipNotFound))
+    ));
+    sqlx::query("INSERT INTO business_memberships(user_id,business_id) VALUES ($1,$2)")
+        .bind(r.user_id)
+        .bind(target)
+        .execute(&pool.admin)
+        .await
+        .unwrap();
+    let (a, b) = tokio::join!(switch(), switch());
+    assert_ne!(a.is_ok(), b.is_ok(), "{a:?} {b:?}");
     let capped:bool=sqlx::query_scalar("SELECT expires_at=absolute_deadline AND absolute_deadline=$1 FROM refresh_sessions WHERE family_id=$2 AND revoked_at IS NULL").bind(input.deadline).bind(input.family_id).fetch_one(&pool.admin).await.unwrap();
     assert!(capped);
-    PgRefreshTokenLookup::new(pool.app).revoke_family(input.family_id,r.user_id,r.business_id).await.unwrap();
-    let count:i64=sqlx::query_scalar("SELECT count(*) FROM refresh_sessions WHERE family_id=$1 AND revoked_at IS NULL").bind(input.family_id).fetch_one(&pool.admin).await.unwrap();
-    assert_eq!(count,0);
+    PgRefreshTokenLookup::new(pool.app)
+        .revoke_family(input.family_id, r.user_id, r.business_id)
+        .await
+        .unwrap();
+    let count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM refresh_sessions WHERE family_id=$1 AND revoked_at IS NULL",
+    )
+    .bind(input.family_id)
+    .fetch_one(&pool.admin)
+    .await
+    .unwrap();
+    assert_eq!(count, 0);
+}
+
+#[tokio::test]
+async fn challenge_and_session_commit_together() {
+    let pool = connect().await;
+    let (user_id, business_id, _) = seed_tenant(&pool.admin).await;
+    let hash = Uuid::new_v4().to_string();
+    let challenges = PgSelectionChallengePersistence::new(pool.app.clone());
+    challenges
+        .issue_challenge(SelectionChallengeInput {
+            user_id,
+            challenge_hash: hash.clone(),
+            expires_at: Utc::now() + Duration::minutes(5),
+        })
+        .await
+        .unwrap();
+    let repo = PgCreateSessionPersistence::new(pool.app);
+    let select = |business_id| {
+        repo.create_session(SessionInput {
+            user_id,
+            business_id,
+            challenge: Some(hash.clone()),
+            token_hash: Uuid::new_v4().to_string(),
+            family_id: Uuid::new_v4(),
+            deadline: Utc::now() + Duration::days(30),
+            expires_at: Utc::now() + Duration::days(7),
+        })
+    };
+    assert!(matches!(
+        select(Uuid::new_v4()).await,
+        Err(AppError::Auth(AuthError::MembershipNotFound))
+    ));
+    let (a, b) = tokio::join!(select(business_id), select(business_id));
+    let loser = if a.is_ok() {
+        b
+    } else {
+        b.unwrap();
+        a
+    };
+    assert!(matches!(
+        loser,
+        Err(AppError::Auth(AuthError::ChallengeInvalid))
+    ));
 }

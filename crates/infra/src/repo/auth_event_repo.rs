@@ -28,7 +28,10 @@ impl AuthEventLogger for PgAuthEventLogger {
         .bind(&event.metadata)
         .execute(&self.pool)
         .await
-        .map_err(|e| AppError::Database(e.to_string()))?;
+        .map_err(|e| {
+            tracing::warn!(event_type = %event.event_type, "auth event persistence failed");
+            AppError::Database(e.to_string())
+        })?;
 
         Ok(())
     }

@@ -61,6 +61,9 @@ impl RotateRefreshPersistence for PgRotateRefreshPersistence {
         let user_id: Uuid = old_row.get("user_id");
 
         let deadline: chrono::DateTime<chrono::Utc> = old_row.get("deadline");
+        if deadline <= chrono::Utc::now() {
+            return Err(AuthError::TokenExpired.into());
+        }
         let a = super::access::load(&mut tx, user_id, input.business_id).await?;
         let membership_id = a.id;
         let auth_version = a.version;

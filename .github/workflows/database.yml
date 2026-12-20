@@ -29,6 +29,4 @@ jobs:
       - run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
       - name: Check formatting
         if: always()
-        run: |
-          cargo fmt --all
-          git diff --exit-code -U0 -- '*.rs'
+        run: cargo fmt --all -- --check
