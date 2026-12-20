@@ -5,7 +5,7 @@ use api::router;
 use api::state::AppState;
 use infra::jwt::JwtService;
 use tokio::net::TcpListener;
-use tower_http::cors::{AllowHeaders, AllowMethods, CorsLayer};
+use tower_http::cors::CorsLayer;
 use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
 
@@ -58,8 +58,18 @@ async fn main() -> ExitCode {
                 .parse::<axum::http::HeaderValue>()
                 .expect("valid FRONTEND_ORIGIN"),
         )
-        .allow_methods(AllowMethods::any())
-        .allow_headers(AllowHeaders::any())
+        .allow_methods([
+            axum::http::Method::GET,
+            axum::http::Method::POST,
+            axum::http::Method::PUT,
+            axum::http::Method::PATCH,
+            axum::http::Method::DELETE,
+        ])
+        .allow_headers([
+            axum::http::header::CONTENT_TYPE,
+            axum::http::header::AUTHORIZATION,
+            axum::http::header::ACCEPT,
+        ])
         .allow_credentials(true);
 
     let app = router(state).layer(cors);
