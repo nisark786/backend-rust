@@ -23,6 +23,7 @@ chrono.workspace = true
 domain.workspace = true
 app.workspace = true
 infra.workspace = true
+hex.workspace = true
 sqlx.workspace = true
 time.workspace = true
 

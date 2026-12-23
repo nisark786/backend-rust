@@ -127,18 +127,14 @@ async fn seed_tenant(pool: &PgPool) -> (Uuid, Uuid, Uuid) {
     let business_id = Uuid::new_v4();
     let membership_id = Uuid::new_v4();
 
-    let bytes = user_id.as_bytes();
-    let suffix = u64::from_be_bytes([
-        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-    ]) % 10_000_000_000u64;
-    let phone = format!("+91{suffix:010}");
+    let email = format!("seed+{}@example.com", user_id);
 
     sqlx::query(
-        "INSERT INTO users (id, phone_number, full_name, password_hash, is_active)
-         VALUES ($1, $2, 'Test User', 'hash', true)",
+        "INSERT INTO users (id, email, email_verified_at, full_name, password_hash, is_active)
+         VALUES ($1, $2, NOW(), 'Test User', 'hash', true)",
     )
     .bind(user_id)
-    .bind(phone)
+    .bind(email)
     .execute(pool)
     .await
     .expect("insert user");
@@ -1012,13 +1008,15 @@ async fn rls_audit_logs_cannot_be_updated_or_deleted_by_runtime() {
 }
 
 fn registration() -> RegistrationInput {
-    let suffix = Uuid::new_v4().as_u128() % 1_000_000_000;
+    let id = Uuid::new_v4();
     RegistrationInput {
         deadline: Utc::now() + Duration::days(30),
-        phone_number: format!("+919{suffix:09}"),
-        password_hash: "fixture".into(),
+        email: format!("test+{}@example.com", id.as_u128()),
+        password_hash: Some("fixture".into()),
+        google_id: None,
+        email_verified: true,
         full_name: "Registration test".into(),
-        business_name: Uuid::new_v4().to_string(),
+        business_name: id.to_string(),
         token_hash: Uuid::new_v4().to_string(),
         family_id: Uuid::new_v4(),
         expires_at: Utc::now() + Duration::days(1),
@@ -1031,7 +1029,7 @@ async fn registration_creates_owner_session_and_audit_once() {
     let repo = PgRegistrationPersistence::new(pool.app.clone());
     let input = registration();
     let mut other = registration();
-    other.phone_number.clone_from(&input.phone_number);
+    other.email.clone_from(&input.email);
     let (a, b) = tokio::join!(
         repo.create_registration(input),
         repo.create_registration(other)
@@ -1039,7 +1037,7 @@ async fn registration_creates_owner_session_and_audit_once() {
     let (winner, loser) = if a.is_ok() { (a, b) } else { (b, a) };
     assert!(matches!(
         loser,
-        Err(AppError::Auth(AuthError::PhoneAlreadyRegistered))
+        Err(AppError::Auth(AuthError::EmailAlreadyRegistered))
     ));
     let reg = winner.unwrap();
     let count: i64 = sqlx::query_scalar(
@@ -1076,11 +1074,11 @@ async fn late_session_failure_rolls_back_registration() {
 
 async fn assert_registration_absent(pool: &Pools, input: &RegistrationInput) {
     let exists: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT FROM users WHERE phone_number = $1)
+        "SELECT EXISTS (SELECT FROM users WHERE email = $1)
              OR EXISTS (SELECT FROM businesses WHERE name = $2)
              OR EXISTS (SELECT FROM refresh_sessions WHERE family_id = $3)",
     )
-    .bind(&input.phone_number)
+    .bind(&input.email)
     .bind(&input.business_name)
     .bind(input.family_id)
     .fetch_one(&pool.admin)

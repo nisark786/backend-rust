@@ -1,8 +1,8 @@
-//! JWT access token encoding and decoding (HMAC-SHA256).
+//! JWT access token and pending-token encoding/decoding (HMAC-SHA256).
 
 use app::auth::TokenService;
 use app::error::AppError;
-use domain::auth::AuthClaims;
+use domain::auth::{AuthClaims, AuthError, GooglePendingClaims};
 use jsonwebtoken::{DecodingKey, EncodingKey, Header, Validation, decode, encode};
 
 #[derive(Clone)]
@@ -32,7 +32,22 @@ impl TokenService for JwtService {
         validation.set_required_spec_claims(&["exp", "sub"]);
 
         let data = decode::<AuthClaims>(token, &self.decoding_key, &validation)
-            .map_err(|_| AppError::Auth(domain::auth::AuthError::TokenExpired))?;
+            .map_err(|_| AppError::Auth(AuthError::TokenExpired))?;
+        Ok(data.claims)
+    }
+
+    fn issue_pending_token(&self, claims: &GooglePendingClaims) -> Result<String, AppError> {
+        encode(&Header::default(), claims, &self.encoding_key)
+            .map_err(|e| AppError::Internal(format!("pending JWT encode failed: {e}")))
+    }
+
+    fn decode_pending_token(&self, token: &str) -> Result<GooglePendingClaims, AppError> {
+        let mut validation = Validation::default();
+        validation.leeway = 0;
+        validation.set_required_spec_claims(&["exp"]);
+
+        let data = decode::<GooglePendingClaims>(token, &self.decoding_key, &validation)
+            .map_err(|_| AppError::Auth(AuthError::PendingTokenInvalid))?;
         Ok(data.claims)
     }
 }

@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use domain::rbac::{
-    AccessDecision, AccessPolicy, OverrideEffect, PhoneNumber, RbacError, can_grant_permissions,
+    AccessDecision, AccessPolicy, Email, OverrideEffect, RbacError, can_grant_permissions,
     evaluate_permission,
 };
 
@@ -10,21 +10,33 @@ fn set(items: &[&str]) -> HashSet<String> {
 }
 
 #[test]
-fn phone_number_normalizes_and_validates_e164() {
-    let phone = PhoneNumber::parse(" +91 98765-43210 ").expect("valid E.164");
-    assert_eq!(phone.as_str(), "+919876543210");
+fn email_normalizes_and_validates() {
+    let email = Email::parse("  User@Example.COM  ").expect("valid email");
+    assert_eq!(email.as_str(), "user@example.com");
 
-    assert_eq!(
-        PhoneNumber::parse("9876543210"),
-        Err(RbacError::InvalidPhoneNumber("must start with '+'"))
-    );
     assert!(matches!(
-        PhoneNumber::parse("+9198"),
-        Err(RbacError::InvalidPhoneNumber(_))
+        Email::parse("not-an-email"),
+        Err(RbacError::InvalidEmail(_))
     ));
     assert!(matches!(
-        PhoneNumber::parse("+9198765abcde"),
-        Err(RbacError::InvalidPhoneNumber(_))
+        Email::parse("missing-domain@"),
+        Err(RbacError::InvalidEmail(_))
+    ));
+    assert!(matches!(
+        Email::parse("@missing-local"),
+        Err(RbacError::InvalidEmail(_))
+    ));
+    assert!(matches!(
+        Email::parse("no-dot-domain@nodot"),
+        Err(RbacError::InvalidEmail(_))
+    ));
+    assert!(matches!(Email::parse(""), Err(RbacError::InvalidEmail(_))));
+    // 256 chars — over the 254-char limit
+    let long = format!("{}@b.com", "a".repeat(250));
+    assert_eq!(long.len(), 256);
+    assert!(matches!(
+        Email::parse(&long),
+        Err(RbacError::InvalidEmail(_))
     ));
 }
 

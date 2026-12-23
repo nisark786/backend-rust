@@ -29,9 +29,13 @@ chrono = { version = "0.4", features = ["serde"] }
 argon2 = "0.5"
 jsonwebtoken = "9"
 sha2 = "0.10"
-rand = "0.9"
+hmac = "0.12"
+subtle = "2"
+rand = "0.10"
 hex = "0.4"
 thiserror = "2"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+lettre = { version = "0.11", features = ["tokio1-native-tls"] }
 time = "0.3"
 domain = { path = "crates/domain" }
 app = { path = "crates/app" }

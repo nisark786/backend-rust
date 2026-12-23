@@ -2,6 +2,7 @@
 
 use app::error::AppError;
 use app::persistence::RegisterPersistence;
+use chrono::Utc;
 use domain::auth::{AuthError, RegistrationInput, RegistrationOutput};
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -28,22 +29,30 @@ impl RegisterPersistence for PgRegistrationPersistence {
             .await
             .map_err(|e| AppError::Database(e.to_string()))?;
 
+        let email_verified_at = if input.email_verified {
+            Some(Utc::now())
+        } else {
+            None
+        };
+
         let user_id: Uuid = sqlx::query_scalar(
-            "INSERT INTO users (phone_number, full_name, password_hash)
-             VALUES ($1, $2, $3)
+            "INSERT INTO users (email, full_name, password_hash, google_id, email_verified_at)
+             VALUES ($1, $2, $3, $4, $5)
              RETURNING id",
         )
-        .bind(&input.phone_number)
+        .bind(&input.email)
         .bind(&input.full_name)
         .bind(&input.password_hash)
+        .bind(&input.google_id)
+        .bind(email_verified_at)
         .fetch_one(&mut *tx)
         .await
         .map_err(|e| {
             if let Some(db_err) = e.as_database_error()
                 && db_err.code().as_deref() == Some("23505")
-                && db_err.constraint() == Some("users_phone_number_key")
+                && db_err.constraint() == Some("users_email_unique")
             {
-                return AppError::Auth(AuthError::PhoneAlreadyRegistered);
+                return AppError::Auth(AuthError::EmailAlreadyRegistered);
             }
             AppError::Database(e.to_string())
         })?;
@@ -55,7 +64,6 @@ impl RegisterPersistence for PgRegistrationPersistence {
                 .await
                 .map_err(|e| AppError::Database(e.to_string()))?;
 
-        // Set tenant context — required for all RLS-protected inserts below
         sqlx::query("SELECT set_config('app.current_business_id', $1, true)")
             .bind(business_id.to_string())
             .execute(&mut *tx)
@@ -105,7 +113,7 @@ impl RegisterPersistence for PgRegistrationPersistence {
         .map_err(|e| AppError::Database(e.to_string()))?;
 
         let session_id: Uuid = sqlx::query_scalar(
-            "INSERT INTO refresh_sessions (user_id, business_id, family_id, token_hash, expires_at,absolute_deadline)
+            "INSERT INTO refresh_sessions (user_id, business_id, family_id, token_hash, expires_at, absolute_deadline)
              VALUES ($1, $2, $3, $4, LEAST($5::timestamptz,$6),$6)
              RETURNING id",
         )
@@ -113,7 +121,8 @@ impl RegisterPersistence for PgRegistrationPersistence {
         .bind(business_id)
         .bind(input.family_id)
         .bind(&input.token_hash)
-        .bind(input.expires_at).bind(input.deadline)
+        .bind(input.expires_at)
+        .bind(input.deadline)
         .fetch_one(&mut *tx)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;

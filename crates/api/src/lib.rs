@@ -40,6 +40,21 @@ pub fn router(state: AppState) -> Router {
         .route("/auth/refresh", post(auth_handlers::refresh))
         .route("/auth/logout", post(auth_handlers::logout))
         .route("/auth/register", post(auth_handlers::register))
+        .route(
+            "/auth/verify-registration",
+            post(auth_handlers::verify_registration),
+        )
+        .route("/auth/resend-otp", post(auth_handlers::resend_otp))
+        .route("/auth/google", post(auth_handlers::google_sign_in))
+        .route(
+            "/auth/google/complete",
+            post(auth_handlers::google_complete),
+        )
+        .route(
+            "/auth/forgot-password",
+            post(auth_handlers::forgot_password),
+        )
+        .route("/auth/reset-password", post(auth_handlers::reset_password))
         .layer(axum::extract::DefaultBodyLimit::max(16384))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),

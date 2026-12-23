@@ -22,6 +22,8 @@ struct ApiErrorDetail {
     request_id: Uuid,
     #[serde(skip_serializing_if = "Option::is_none")]
     fields: Option<HashMap<String, Vec<String>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    retry_after_seconds: Option<u64>,
 }
 
 pub struct ApiError(pub AppError);
@@ -34,6 +36,13 @@ impl From<AppError> for ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
+        let retry_after = match &self.0 {
+            AppError::Auth(AuthError::ResendTooSoon {
+                retry_after_seconds,
+            }) => Some(*retry_after_seconds),
+            _ => None,
+        };
+
         let (status, code, message) = match &self.0 {
             AppError::Auth(auth_err) => match auth_err {
                 AuthError::Field(_, message) => (
@@ -44,7 +53,7 @@ impl IntoResponse for ApiError {
                 AuthError::InvalidCredentials => (
                     StatusCode::UNAUTHORIZED,
                     "INVALID_CREDENTIALS",
-                    "Invalid phone number or password.",
+                    "Invalid email or password.",
                 ),
                 AuthError::InactiveUser => (
                     StatusCode::FORBIDDEN,
@@ -81,10 +90,10 @@ impl IntoResponse for ApiError {
                     "MEMBERSHIP_NOT_FOUND",
                     "No active membership found for this business.",
                 ),
-                AuthError::PhoneAlreadyRegistered => (
+                AuthError::EmailAlreadyRegistered => (
                     StatusCode::CONFLICT,
-                    "PHONE_ALREADY_REGISTERED",
-                    "This phone number is already registered.",
+                    "EMAIL_ALREADY_REGISTERED",
+                    "An account with this email already exists.",
                 ),
                 AuthError::WeakPassword => (
                     StatusCode::UNPROCESSABLE_ENTITY,
@@ -95,6 +104,31 @@ impl IntoResponse for ApiError {
                     StatusCode::UNAUTHORIZED,
                     "CHALLENGE_INVALID",
                     "The selection challenge is invalid, expired, or already used.",
+                ),
+                AuthError::EmailNotVerified => (
+                    StatusCode::FORBIDDEN,
+                    "EMAIL_NOT_VERIFIED",
+                    "Please verify your email address before signing in.",
+                ),
+                AuthError::OtpInvalid => (
+                    StatusCode::BAD_REQUEST,
+                    "OTP_INVALID",
+                    "The verification code is incorrect or has expired.",
+                ),
+                AuthError::GoogleTokenInvalid => (
+                    StatusCode::BAD_REQUEST,
+                    "GOOGLE_TOKEN_INVALID",
+                    "Google sign-in failed. Please try again.",
+                ),
+                AuthError::ResendTooSoon { .. } => (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "RESEND_TOO_SOON",
+                    "A code was sent recently. Please wait before requesting another.",
+                ),
+                AuthError::PendingTokenInvalid => (
+                    StatusCode::BAD_REQUEST,
+                    "PENDING_TOKEN_INVALID",
+                    "The pending sign-in token is invalid or has expired.",
                 ),
             },
             AppError::Database(_) => {
@@ -122,15 +156,13 @@ impl IntoResponse for ApiError {
                     code,
                     message: message.to_string(),
                     request_id: crate::guard::request_id(),
+                    retry_after_seconds: retry_after,
                     fields: match self.0 {
                         AppError::Auth(AuthError::Field(key, _)) => {
                             Some(HashMap::from([(key.into(), vec![message.into()])]))
                         }
-                        AppError::Auth(AuthError::PhoneAlreadyRegistered) => {
-                            Some(HashMap::from([(
-                                "phone_number".into(),
-                                vec![message.into()],
-                            )]))
+                        AppError::Auth(AuthError::EmailAlreadyRegistered) => {
+                            Some(HashMap::from([("email".into(), vec![message.into()])]))
                         }
                         AppError::Auth(AuthError::WeakPassword) => {
                             Some(HashMap::from([("password".into(), vec![message.into()])]))

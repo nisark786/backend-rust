@@ -1,7 +1,7 @@
 //! Refresh token generation and hashing.
 
 use app::auth::RefreshTokenService;
-use rand::Rng;
+use rand::RngExt;
 use sha2::{Digest, Sha256};
 
 #[derive(Clone)]

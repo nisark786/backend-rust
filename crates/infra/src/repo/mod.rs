@@ -1,5 +1,6 @@
 pub mod auth_event_repo;
 pub mod me_repo;
+pub mod otp_repo;
 pub mod refresh_repo;
 pub mod registration_repo;
 pub mod rotate_repo;

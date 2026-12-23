@@ -19,11 +19,11 @@ impl PgAuthEventLogger {
 impl AuthEventLogger for PgAuthEventLogger {
     async fn log_event(&self, event: AuthEvent) -> Result<(), AppError> {
         sqlx::query(
-            "INSERT INTO auth_events (event_type, phone_number, user_id, metadata)
+            "INSERT INTO auth_events (event_type, email, user_id, metadata)
              VALUES ($1, $2, $3, $4)",
         )
         .bind(&event.event_type)
-        .bind(&event.phone_number)
+        .bind(&event.email)
         .bind(event.user_id)
         .bind(&event.metadata)
         .execute(&self.pool)

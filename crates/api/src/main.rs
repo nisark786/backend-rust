@@ -1,9 +1,14 @@
+use std::env;
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use api::config::Config;
 use api::router;
 use api::state::AppState;
+use infra::email::{LogEmailSender, SmtpEmailSender};
+use infra::google::GoogleJwksVerifier;
 use infra::jwt::JwtService;
+use infra::repo::otp_repo::PgOtpRepository;
 use tokio::net::TcpListener;
 use tower_http::cors::CorsLayer;
 use tracing::{error, info};
@@ -49,7 +54,7 @@ async fn main() -> ExitCode {
     };
 
     let jwt_service = JwtService::new(config.jwt_secret.as_bytes());
-    let mut state = AppState::new(pool, jwt_service);
+    let mut state = AppState::new(pool.clone(), jwt_service);
     state.settings = match api::state::SessionSettings::from_config(&config) {
         Ok(s) => s,
         Err(e) => {
@@ -57,6 +62,61 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+
+    // OTP repository — requires OTP_HMAC_KEY (hex-encoded 32+ bytes)
+    let hmac_key = match env::var("OTP_HMAC_KEY") {
+        Ok(raw) => match hex::decode(raw.trim()) {
+            Ok(bytes) if bytes.len() >= 16 => bytes,
+            Ok(_) => {
+                error!("OTP_HMAC_KEY must be at least 16 bytes (32 hex chars)");
+                return ExitCode::FAILURE;
+            }
+            Err(_) => {
+                error!("OTP_HMAC_KEY must be valid hex");
+                return ExitCode::FAILURE;
+            }
+        },
+        Err(_) => {
+            error!("OTP_HMAC_KEY is required");
+            return ExitCode::FAILURE;
+        }
+    };
+    state.otp_repo = Some(Arc::new(PgOtpRepository::new(pool.clone(), hmac_key)));
+
+    // Email sender — EMAIL_MODE=log (default) or smtp
+    let email_mode = env::var("EMAIL_MODE").unwrap_or_else(|_| "log".into());
+    state.email_sender = match email_mode.trim() {
+        "smtp" => {
+            let username = env::var("SMTP_USERNAME").unwrap_or_default();
+            let password = env::var("SMTP_PASSWORD").unwrap_or_default();
+            let from =
+                env::var("EMAIL_FROM").unwrap_or_else(|_| format!("TraceStack <{}>", username));
+            match SmtpEmailSender::new(&username, &password, &from) {
+                Ok(sender) => {
+                    info!("email: using Gmail SMTP ({})", username);
+                    Some(Arc::new(sender) as Arc<dyn app::auth::EmailSender>)
+                }
+                Err(e) => {
+                    error!("SMTP setup failed: {e}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+        _ => {
+            info!("email: using log sender (set EMAIL_MODE=smtp for real email)");
+            Some(Arc::new(LogEmailSender) as Arc<dyn app::auth::EmailSender>)
+        }
+    };
+
+    // Google verifier — GOOGLE_CLIENT_ID optional (signs in disabled if not set)
+    let google_client_id = env::var("GOOGLE_CLIENT_ID").unwrap_or_default();
+    if google_client_id.is_empty() {
+        info!(
+            "GOOGLE_CLIENT_ID not set — Google sign-in disabled (will return GoogleTokenInvalid)"
+        );
+    }
+    state.google_verifier = Some(Arc::new(GoogleJwksVerifier::new(google_client_id))
+        as Arc<dyn app::auth::GoogleTokenVerifier>);
 
     let cors = CorsLayer::new()
         .allow_origin(

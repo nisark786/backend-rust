@@ -8,46 +8,44 @@ use std::fmt;
 /// Errors raised by pure identity or authorization checks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RbacError {
-    InvalidPhoneNumber(&'static str),
+    InvalidEmail(&'static str),
 }
 
 impl fmt::Display for RbacError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::InvalidPhoneNumber(reason) => write!(f, "invalid phone number: {reason}"),
+            Self::InvalidEmail(reason) => write!(f, "invalid email: {reason}"),
         }
     }
 }
 
 impl std::error::Error for RbacError {}
 
-/// Normalized E.164 mobile number (e.g. `+919876543210`).
+/// Normalized email address (lowercase, max 254 chars).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct PhoneNumber(String);
+pub struct Email(String);
 
-impl PhoneNumber {
-    /// Strips spaces and dashes, then validates strict E.164 (`+` followed by 8–15 digits).
+impl Email {
+    /// Trims whitespace, lowercases, and validates basic format.
     pub fn parse(raw: &str) -> Result<Self, RbacError> {
-        let cleaned: String = raw
-            .trim()
-            .chars()
-            .filter(|c| *c != ' ' && *c != '-')
-            .collect();
-
-        let Some(digits) = cleaned.strip_prefix('+') else {
-            return Err(RbacError::InvalidPhoneNumber("must start with '+'"));
-        };
-        if !(8..=15).contains(&digits.len()) {
-            return Err(RbacError::InvalidPhoneNumber(
-                "must contain 8 to 15 digits after '+'",
-            ));
+        let normalized = raw.trim().to_lowercase();
+        if normalized.is_empty() {
+            return Err(RbacError::InvalidEmail("must not be empty"));
         }
-        if !digits.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(RbacError::InvalidPhoneNumber(
-                "must contain only digits after '+'",
-            ));
+        if normalized.len() > 254 {
+            return Err(RbacError::InvalidEmail("must not exceed 254 characters"));
         }
-        Ok(Self(cleaned))
+        if !normalized.contains('@') {
+            return Err(RbacError::InvalidEmail("must contain '@'"));
+        }
+        let parts: Vec<&str> = normalized.splitn(2, '@').collect();
+        if parts[0].is_empty() {
+            return Err(RbacError::InvalidEmail("local part must not be empty"));
+        }
+        if parts[1].is_empty() || !parts[1].contains('.') {
+            return Err(RbacError::InvalidEmail("domain part is invalid"));
+        }
+        Ok(Self(normalized))
     }
 
     pub fn as_str(&self) -> &str {

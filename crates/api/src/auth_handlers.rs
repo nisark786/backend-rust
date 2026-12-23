@@ -8,7 +8,7 @@ use axum::response::{IntoResponse, Response};
 use axum_extra::extract::CookieJar;
 use axum_extra::extract::cookie::{Cookie, SameSite};
 use domain::auth::{IdentifyBusinessRow, LoginResult, MeResponse};
-use domain::rbac::PhoneNumber;
+use domain::rbac::Email;
 use serde::{Deserialize, Serialize};
 use time::Duration;
 use uuid::Uuid;
@@ -23,7 +23,7 @@ use crate::state::AppState;
 
 #[derive(Debug, Deserialize)]
 pub struct LoginBody {
-    pub phone_number: String,
+    pub email: String,
     pub password: String,
 }
 
@@ -39,11 +39,49 @@ pub struct SwitchBusinessBody {
 }
 
 #[derive(Debug, Deserialize)]
-pub struct RegisterBody {
-    pub phone_number: String,
+pub struct InitiateRegistrationBody {
+    pub email: String,
     pub password: String,
     pub full_name: String,
     pub business_name: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct VerifyRegistrationBody {
+    pub email: String,
+    pub otp: String,
+    pub password: String,
+    pub full_name: String,
+    pub business_name: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ResendOtpBody {
+    pub email: String,
+    pub purpose: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct GoogleSignInBody {
+    pub id_token: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct GoogleCompleteBody {
+    pub pending_token: String,
+    pub business_name: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ForgotPasswordBody {
+    pub email: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ResetPasswordBody {
+    pub email: String,
+    pub otp: String,
+    pub new_password: String,
 }
 
 // ---------------------------------------------------------------------------
@@ -60,8 +98,19 @@ pub struct LogoutResponseBody {
     pub logged_out: bool,
 }
 
-/// Serialises as `{ "type": "authenticated", ... }` or
-/// `{ "type": "business_selection_required", ... }`.
+#[derive(Debug, Serialize)]
+pub struct OtpSentBody {
+    pub status: &'static str,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PasswordResetBody {
+    pub status: &'static str,
+}
+
+/// Serialises as `{ "type": "authenticated", ... }`,
+/// `{ "type": "business_selection_required", ... }`, or
+/// `{ "type": "needs_business_name", "pending_token": "..." }`.
 #[derive(Debug, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum LoginResponseBody {
@@ -76,6 +125,9 @@ pub enum LoginResponseBody {
         challenge_token: String,
         expires_in: u32,
         businesses: Vec<IdentifyBusinessRow>,
+    },
+    NeedsBusinessName {
+        pending_token: String,
     },
 }
 
@@ -98,6 +150,19 @@ fn build_auth_service(
     impl app::persistence::SelectionChallengePersistence + '_,
     impl app::persistence::SwitchBusinessPersistence + '_,
 > {
+    let otp_repo = state
+        .otp_repo
+        .clone()
+        .expect("otp_repo not initialized — set OTP_HMAC_KEY");
+    let email_sender = state
+        .email_sender
+        .clone()
+        .expect("email_sender not initialized — set EMAIL_MODE");
+    let google_verifier = state
+        .google_verifier
+        .clone()
+        .expect("google_verifier not initialized — set GOOGLE_CLIENT_ID");
+
     AuthService {
         users: state.user_repo.clone(),
         reg_persistence: state.reg_persistence.clone(),
@@ -114,6 +179,9 @@ fn build_auth_service(
         absolute_ttl: chrono::Duration::seconds(state.settings.absolute),
         challenge_ttl: chrono::Duration::seconds(state.settings.challenge),
         refresh_token_ttl: chrono::Duration::seconds(state.settings.inactivity),
+        otp_repo,
+        email_sender,
+        google_verifier,
     }
 }
 
@@ -153,24 +221,20 @@ fn build_expired_cookie(state: &AppState, name: &str, path: &str) -> Cookie<'sta
     builder.build()
 }
 
-// ---------------------------------------------------------------------------
-// Handler: POST /auth/login
-// ---------------------------------------------------------------------------
-
-pub async fn login(
-    State(state): State<AppState>,
+fn set_session_cookies(
+    state: &AppState,
     jar: CookieJar,
-    Json(body): Json<LoginBody>,
+    tokens: &domain::auth::TokenPair,
+) -> CookieJar {
+    jar.add(build_access_cookie(state, &tokens.access_token))
+        .add(build_refresh_cookie(state, &tokens.refresh_token))
+}
+
+fn login_result_to_response(
+    state: &AppState,
+    jar: CookieJar,
+    result: LoginResult,
 ) -> Result<Response, ApiError> {
-    let phone = phone_input(&body.phone_number, &body.password)?;
-
-    let auth_service = build_auth_service(&state);
-
-    let result = auth_service
-        .login(&phone, &body.password)
-        .await
-        .map_err(ApiError::from)?;
-
     match result {
         LoginResult::Authenticated {
             user_id,
@@ -180,9 +244,7 @@ pub async fn login(
             permissions,
             tokens,
         } => {
-            let jar = jar
-                .add(build_access_cookie(&state, &tokens.access_token))
-                .add(build_refresh_cookie(&state, &tokens.refresh_token));
+            let jar = set_session_cookies(state, jar, &tokens);
             Ok((
                 jar,
                 Json(LoginResponseBody::Authenticated {
@@ -205,7 +267,30 @@ pub async fn login(
             businesses,
         })
         .into_response()),
+        LoginResult::NeedsBusinessName { pending_token } => Ok((
+            StatusCode::ACCEPTED,
+            Json(LoginResponseBody::NeedsBusinessName { pending_token }),
+        )
+            .into_response()),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Handler: POST /auth/login
+// ---------------------------------------------------------------------------
+
+pub async fn login(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Json(body): Json<LoginBody>,
+) -> Result<Response, ApiError> {
+    let email = email_input(&body.email, &body.password)?;
+    let auth_service = build_auth_service(&state);
+    let result = auth_service
+        .login(&email, &body.password)
+        .await
+        .map_err(ApiError::from)?;
+    login_result_to_response(&state, jar, result)
 }
 
 // ---------------------------------------------------------------------------
@@ -218,41 +303,11 @@ pub async fn select_business(
     Json(body): Json<SelectBusinessBody>,
 ) -> Result<Response, ApiError> {
     let auth_service = build_auth_service(&state);
-
     let result = auth_service
         .select_business(&body.challenge_token, body.business_id)
         .await
         .map_err(ApiError::from)?;
-
-    match result {
-        LoginResult::Authenticated {
-            user_id,
-            business_id,
-            full_name,
-            business_name,
-            permissions,
-            tokens,
-        } => {
-            let jar = jar
-                .add(build_access_cookie(&state, &tokens.access_token))
-                .add(build_refresh_cookie(&state, &tokens.refresh_token));
-            Ok((
-                jar,
-                Json(LoginResponseBody::Authenticated {
-                    user_id,
-                    full_name,
-                    business_id,
-                    business_name,
-                    permissions,
-                }),
-            )
-                .into_response())
-        }
-        LoginResult::BusinessSelectionRequired { .. } => Err(app::error::AppError::Internal(
-            "select_business returned unexpected BusinessSelectionRequired".into(),
-        )
-        .into()),
-    }
+    login_result_to_response(&state, jar, result)
 }
 
 // ---------------------------------------------------------------------------
@@ -303,37 +358,7 @@ pub async fn switch_business(
         .switch_business(refresh_token.value(), body.business_id)
         .await
         .map_err(ApiError::from)?;
-
-    // switch_business always returns Authenticated; guard against accidental variant
-    match result {
-        LoginResult::Authenticated {
-            user_id,
-            business_id,
-            full_name,
-            business_name,
-            permissions,
-            tokens,
-        } => {
-            let jar = jar
-                .add(build_access_cookie(&state, &tokens.access_token))
-                .add(build_refresh_cookie(&state, &tokens.refresh_token));
-            Ok((
-                jar,
-                Json(LoginResponseBody::Authenticated {
-                    user_id,
-                    full_name,
-                    business_id,
-                    business_name,
-                    permissions,
-                }),
-            )
-                .into_response())
-        }
-        LoginResult::BusinessSelectionRequired { .. } => Err(app::error::AppError::Internal(
-            "switch_business returned unexpected BusinessSelectionRequired".into(),
-        )
-        .into()),
-    }
+    login_result_to_response(&state, jar, result)
 }
 
 // ---------------------------------------------------------------------------
@@ -354,10 +379,7 @@ pub async fn refresh(
         .await
         .map_err(ApiError::from)?;
 
-    let jar = jar
-        .add(build_access_cookie(&state, &result.tokens.access_token))
-        .add(build_refresh_cookie(&state, &result.tokens.refresh_token));
-
+    let jar = set_session_cookies(&state, jar, &result.tokens);
     Ok((jar, Json(RefreshResponseBody { refreshed: true })))
 }
 
@@ -410,16 +432,15 @@ pub async fn ready(State(state): State<AppState>) -> Result<Json<ReadyResponse>,
 }
 
 // ---------------------------------------------------------------------------
-// Handler: POST /auth/register
+// Handler: POST /auth/register  (initiates OTP flow)
 // ---------------------------------------------------------------------------
 
 pub async fn register(
     State(state): State<AppState>,
-    jar: CookieJar,
-    Json(body): Json<RegisterBody>,
-) -> Result<Response, ApiError> {
-    let phone = phone_input(&body.phone_number, &body.password)?;
-
+    axum::extract::ConnectInfo(addr): axum::extract::ConnectInfo<std::net::SocketAddr>,
+    Json(body): Json<InitiateRegistrationBody>,
+) -> Result<(StatusCode, Json<OtpSentBody>), ApiError> {
+    let email = email_input(&body.email, &body.password)?;
     let full = body.full_name.trim();
     let business = body.business_name.trim();
     for (field, value, max) in [("full_name", full, 100), ("business_name", business, 150)] {
@@ -428,55 +449,189 @@ pub async fn register(
         }
     }
     let auth_service = build_auth_service(&state);
-    let result = auth_service
-        .register(&phone, &body.password, full, business)
+    auth_service
+        .initiate_registration(
+            &email,
+            &body.password,
+            full,
+            business,
+            Some(addr.ip().to_string()),
+        )
         .await
         .map_err(ApiError::from)?;
 
-    match result {
-        LoginResult::Authenticated {
-            user_id,
-            business_id,
-            full_name,
-            business_name,
-            permissions,
-            tokens,
-        } => {
-            let jar = jar
-                .add(build_access_cookie(&state, &tokens.access_token))
-                .add(build_refresh_cookie(&state, &tokens.refresh_token));
-            Ok((
-                jar,
-                Json(LoginResponseBody::Authenticated {
-                    user_id,
-                    full_name,
-                    business_id,
-                    business_name,
-                    permissions,
-                }),
-            )
-                .into_response())
-        }
-        LoginResult::BusinessSelectionRequired { .. } => Err(app::error::AppError::Internal(
-            "register returned unexpected BusinessSelectionRequired".into(),
-        )
-        .into()),
-    }
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(OtpSentBody { status: "otp_sent" }),
+    ))
 }
 
-fn phone_input(raw: &str, password: &str) -> Result<PhoneNumber, ApiError> {
+// ---------------------------------------------------------------------------
+// Handler: POST /auth/verify-registration
+// ---------------------------------------------------------------------------
+
+pub async fn verify_registration(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Json(body): Json<VerifyRegistrationBody>,
+) -> Result<Response, ApiError> {
+    let email = Email::parse(&body.email)
+        .map_err(|_| crate::error::field("email", "Enter a valid email address."))?;
+    let full = body.full_name.trim();
+    let business = body.business_name.trim();
+    for (field, value, max) in [("full_name", full, 100), ("business_name", business, 150)] {
+        if !(2..=max).contains(&value.chars().count()) || value.chars().any(char::is_control) {
+            return Err(crate::error::field(field, "Enter a valid name."));
+        }
+    }
+    if body.otp.len() != 6 || !body.otp.chars().all(|c| c.is_ascii_digit()) {
+        return Err(crate::error::field(
+            "otp",
+            "Enter the 6-digit verification code.",
+        ));
+    }
+    let auth_service = build_auth_service(&state);
+    let result = auth_service
+        .complete_registration(&email, &body.otp, &body.password, full, business)
+        .await
+        .map_err(ApiError::from)?;
+    login_result_to_response(&state, jar, result)
+}
+
+// ---------------------------------------------------------------------------
+// Handler: POST /auth/resend-otp
+// ---------------------------------------------------------------------------
+
+pub async fn resend_otp(
+    State(state): State<AppState>,
+    axum::extract::ConnectInfo(addr): axum::extract::ConnectInfo<std::net::SocketAddr>,
+    Json(body): Json<ResendOtpBody>,
+) -> Result<(StatusCode, Json<OtpSentBody>), ApiError> {
+    let email = Email::parse(&body.email)
+        .map_err(|_| crate::error::field("email", "Enter a valid email address."))?;
+
+    if !matches!(
+        body.purpose.as_str(),
+        "verify_registration" | "password_reset"
+    ) {
+        return Err(crate::error::field("purpose", "Invalid purpose."));
+    }
+
+    let auth_service = build_auth_service(&state);
+    auth_service
+        .resend_otp(&email, &body.purpose, Some(addr.ip().to_string()))
+        .await
+        .map_err(ApiError::from)?;
+
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(OtpSentBody { status: "otp_sent" }),
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// Handler: POST /auth/google
+// ---------------------------------------------------------------------------
+
+pub async fn google_sign_in(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Json(body): Json<GoogleSignInBody>,
+) -> Result<Response, ApiError> {
+    if body.id_token.is_empty() {
+        return Err(crate::error::field("id_token", "Google token is required."));
+    }
+    let auth_service = build_auth_service(&state);
+    let result = auth_service
+        .google_sign_in(&body.id_token)
+        .await
+        .map_err(ApiError::from)?;
+    login_result_to_response(&state, jar, result)
+}
+
+// ---------------------------------------------------------------------------
+// Handler: POST /auth/google/complete
+// ---------------------------------------------------------------------------
+
+pub async fn google_complete(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Json(body): Json<GoogleCompleteBody>,
+) -> Result<Response, ApiError> {
+    let business = body.business_name.trim();
+    if !(2..=150).contains(&business.chars().count()) || business.chars().any(char::is_control) {
+        return Err(crate::error::field(
+            "business_name",
+            "Enter a valid business name.",
+        ));
+    }
+    let auth_service = build_auth_service(&state);
+    let result = auth_service
+        .google_complete(&body.pending_token, business)
+        .await
+        .map_err(ApiError::from)?;
+    login_result_to_response(&state, jar, result)
+}
+
+// ---------------------------------------------------------------------------
+// Handler: POST /auth/forgot-password
+// ---------------------------------------------------------------------------
+
+pub async fn forgot_password(
+    State(state): State<AppState>,
+    axum::extract::ConnectInfo(addr): axum::extract::ConnectInfo<std::net::SocketAddr>,
+    Json(body): Json<ForgotPasswordBody>,
+) -> Result<(StatusCode, Json<OtpSentBody>), ApiError> {
+    // Always return 202 — prevents email enumeration
+    if let Ok(email) = Email::parse(&body.email) {
+        let auth_service = build_auth_service(&state);
+        let _ = auth_service
+            .forgot_password(&email, Some(addr.ip().to_string()))
+            .await;
+    }
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(OtpSentBody { status: "otp_sent" }),
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// Handler: POST /auth/reset-password
+// ---------------------------------------------------------------------------
+
+pub async fn reset_password(
+    State(state): State<AppState>,
+    Json(body): Json<ResetPasswordBody>,
+) -> Result<Json<PasswordResetBody>, ApiError> {
+    let email = Email::parse(&body.email)
+        .map_err(|_| crate::error::field("email", "Enter a valid email address."))?;
+    if body.otp.len() != 6 || !body.otp.chars().all(|c| c.is_ascii_digit()) {
+        return Err(crate::error::field(
+            "otp",
+            "Enter the 6-digit verification code.",
+        ));
+    }
+    let auth_service = build_auth_service(&state);
+    auth_service
+        .reset_password(&email, &body.otp, &body.new_password)
+        .await
+        .map_err(ApiError::from)?;
+
+    Ok(Json(PasswordResetBody {
+        status: "password_reset",
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+fn email_input(raw: &str, password: &str) -> Result<Email, ApiError> {
     if password.is_empty() || password.chars().count() > 256 {
         return Err(crate::error::field(
             "password",
             "Enter a password of up to 256 characters.",
         ));
     }
-    PhoneNumber::parse(raw)
-        .ok()
-        .filter(|p| {
-            p.as_str().strip_prefix("+91").is_some_and(|digits| {
-                digits.len() == 10 && matches!(digits.as_bytes()[0], b'6'..=b'9')
-            })
-        })
-        .ok_or_else(|| crate::error::field("phone_number", "Enter a valid Indian mobile number."))
+    Email::parse(raw).map_err(|_| crate::error::field("email", "Enter a valid email address."))
 }

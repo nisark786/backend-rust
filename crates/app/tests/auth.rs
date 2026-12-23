@@ -1,22 +1,22 @@
 use std::sync::{Arc, Mutex};
 
 use app::auth::{
-    AuthService, PasswordHasher, RefreshTokenLookup, RefreshTokenService, TokenService,
-    UserRepository,
+    AuthService, BoxFuture, EmailSender, GoogleClaims, GoogleTokenVerifier, OtpRepository,
+    PasswordHasher, RefreshTokenLookup, RefreshTokenService, TokenService, UserRepository,
 };
 use app::error::AppError;
 use app::persistence::{
     AuthEventLogger, CreateSessionPersistence, RegisterPersistence, RotateRefreshPersistence,
     SelectionChallengePersistence, SwitchBusinessPersistence,
 };
-use chrono::{Duration, Utc};
+use chrono::{DateTime, Duration, Utc};
 use domain::auth::{
-    AuthClaims, AuthError, AuthEvent, BusinessRow, ConsumeChallengeOutput, IdentifyBusinessRow,
-    LoginResult, RefreshSessionRow, RegistrationInput, RegistrationOutput, RotateInput,
-    RotateOutput, SelectionChallengeInput, SessionInput, SessionOutput, SwitchInput, SwitchOutput,
-    UserRow,
+    AuthClaims, AuthError, AuthEvent, BusinessRow, ConsumeChallengeOutput, GooglePendingClaims,
+    IdentifyBusinessRow, LoginResult, RefreshSessionRow, RegistrationInput, RegistrationOutput,
+    RotateInput, RotateOutput, SelectionChallengeInput, SessionInput, SessionOutput, SwitchInput,
+    SwitchOutput, UserRow,
 };
-use domain::rbac::PhoneNumber;
+use domain::rbac::Email;
 use uuid::Uuid;
 
 // ---------------------------------------------------------------------------
@@ -31,8 +31,12 @@ struct MockUserRepo {
 }
 
 impl UserRepository for MockUserRepo {
-    async fn find_by_phone(&self, _phone: &str) -> Result<Option<UserRow>, AppError> {
+    async fn find_by_email(&self, _email: &str) -> Result<Option<UserRow>, AppError> {
         Ok(self.user.clone())
+    }
+
+    async fn find_by_google_id(&self, _google_id: &str) -> Result<Option<UserRow>, AppError> {
+        Ok(None)
     }
 
     async fn find_by_id(&self, _id: Uuid) -> Result<Option<UserRow>, AppError> {
@@ -48,6 +52,14 @@ impl UserRepository for MockUserRepo {
         _user_id: Uuid,
     ) -> Result<Vec<IdentifyBusinessRow>, AppError> {
         Ok(self.businesses.clone())
+    }
+
+    async fn update_password_hash(&self, _user_id: Uuid, _new_hash: &str) -> Result<(), AppError> {
+        Ok(())
+    }
+
+    async fn revoke_all_sessions_for_user(&self, _user_id: Uuid) -> Result<(), AppError> {
+        Ok(())
     }
 }
 
@@ -277,6 +289,25 @@ impl TokenService for MockTokenService {
             iat: Utc::now().timestamp(),
         })
     }
+
+    fn issue_pending_token(&self, claims: &GooglePendingClaims) -> Result<String, AppError> {
+        Ok(format!("mock-pending-{}", claims.google_id))
+    }
+
+    fn decode_pending_token(&self, token: &str) -> Result<GooglePendingClaims, AppError> {
+        let google_id = token
+            .strip_prefix("mock-pending-")
+            .ok_or(AppError::Auth(AuthError::PendingTokenInvalid))?
+            .to_string();
+        let now = Utc::now();
+        Ok(GooglePendingClaims {
+            google_id,
+            email: "pending@example.com".into(),
+            full_name: "Pending User".into(),
+            exp: (now + Duration::minutes(5)).timestamp(),
+            iat: now.timestamp(),
+        })
+    }
 }
 
 #[derive(Clone)]
@@ -289,6 +320,76 @@ impl RefreshTokenService for MockRefreshTokenService {
 
     fn hash(&self, _token: &str) -> String {
         "mock-hash".to_string()
+    }
+}
+
+struct MockOtpRepository {
+    otp_valid: bool,
+    last_sent: Option<DateTime<Utc>>,
+}
+
+impl OtpRepository for MockOtpRepository {
+    fn create_otp<'a>(
+        &'a self,
+        _email: &'a str,
+        _purpose: &'a str,
+        _ip: Option<String>,
+    ) -> BoxFuture<'a, Result<String, AppError>> {
+        Box::pin(async move { Ok("123456".to_string()) })
+    }
+
+    fn verify_and_consume<'a>(
+        &'a self,
+        _email: &'a str,
+        _otp_code: &'a str,
+        _purpose: &'a str,
+    ) -> BoxFuture<'a, Result<bool, AppError>> {
+        let valid = self.otp_valid;
+        Box::pin(async move { Ok(valid) })
+    }
+
+    fn last_sent_at<'a>(
+        &'a self,
+        _email: &'a str,
+        _purpose: &'a str,
+    ) -> BoxFuture<'a, Result<Option<DateTime<Utc>>, AppError>> {
+        let last = self.last_sent;
+        Box::pin(async move { Ok(last) })
+    }
+
+    fn invalidate_active<'a>(
+        &'a self,
+        _email: &'a str,
+        _purpose: &'a str,
+    ) -> BoxFuture<'a, Result<(), AppError>> {
+        Box::pin(async move { Ok(()) })
+    }
+}
+
+struct MockEmailSender;
+
+impl EmailSender for MockEmailSender {
+    fn send_otp_email<'a>(
+        &'a self,
+        _to: &'a str,
+        _otp_code: &'a str,
+        _purpose: &'a str,
+    ) -> BoxFuture<'a, Result<(), AppError>> {
+        Box::pin(async move { Ok(()) })
+    }
+}
+
+struct MockGoogleVerifier {
+    claims: Option<GoogleClaims>,
+}
+
+impl GoogleTokenVerifier for MockGoogleVerifier {
+    fn verify<'a>(&'a self, _id_token: &'a str) -> BoxFuture<'a, Result<GoogleClaims, AppError>> {
+        let result = match &self.claims {
+            Some(c) => Ok(c.clone()),
+            None => Err(AppError::Auth(AuthError::GoogleTokenInvalid)),
+        };
+        Box::pin(async move { result })
     }
 }
 
@@ -309,10 +410,12 @@ fn membership_id() -> Uuid {
 fn active_user() -> UserRow {
     UserRow {
         id: user_id(),
-        phone_number: "+919876543210".to_string(),
+        email: "user@example.com".to_string(),
         full_name: "Test User".to_string(),
-        password_hash: "hashed".to_string(),
+        password_hash: Some("hashed".to_string()),
         is_active: true,
+        email_verified_at: Some(Utc::now()),
+        google_id: None,
     }
 }
 
@@ -430,6 +533,12 @@ fn build_service(
         absolute_ttl: Duration::days(30),
         challenge_ttl: Duration::minutes(5),
         refresh_token_ttl: Duration::days(7),
+        otp_repo: Arc::new(MockOtpRepository {
+            otp_valid: true,
+            last_sent: None,
+        }),
+        email_sender: Arc::new(MockEmailSender),
+        google_verifier: Arc::new(MockGoogleVerifier { claims: None }),
     }
 }
 
@@ -474,8 +583,8 @@ async fn login_success_single_business_returns_authenticated() {
         true,
     );
 
-    let phone = PhoneNumber::parse("+919876543210").unwrap();
-    let result = service.login(&phone, "correct-password").await.unwrap();
+    let email = Email::parse("user@example.com").unwrap();
+    let result = service.login(&email, "correct-password").await.unwrap();
 
     let LoginResult::Authenticated {
         user_id,
@@ -517,8 +626,8 @@ async fn login_multi_business_returns_selection_required() {
         true,
     );
 
-    let phone = PhoneNumber::parse("+919876543210").unwrap();
-    let result = service.login(&phone, "correct-password").await.unwrap();
+    let email = Email::parse("user@example.com").unwrap();
+    let result = service.login(&email, "correct-password").await.unwrap();
 
     let LoginResult::BusinessSelectionRequired {
         challenge_token,
@@ -553,16 +662,16 @@ async fn login_no_businesses_returns_membership_not_found() {
         MockSwitchBusinessPersistence::ok(default_switch_output()),
         true,
     );
-    let phone = PhoneNumber::parse("+919876543210").unwrap();
-    let err = service.login(&phone, "pw").await.unwrap_err();
+    let email = Email::parse("user@example.com").unwrap();
+    let err = service.login(&email, "pw").await.unwrap_err();
     assert!(matches!(err, AppError::Auth(AuthError::MembershipNotFound)));
 }
 
 #[tokio::test]
 async fn login_wrong_password_returns_invalid_credentials() {
     let service = default_service(false);
-    let phone = PhoneNumber::parse("+919876543210").unwrap();
-    let err = service.login(&phone, "wrong").await.unwrap_err();
+    let email = Email::parse("user@example.com").unwrap();
+    let err = service.login(&email, "wrong").await.unwrap_err();
     assert!(matches!(err, AppError::Auth(AuthError::InvalidCredentials)));
 }
 
@@ -583,8 +692,8 @@ async fn login_user_not_found_returns_invalid_credentials() {
         MockSwitchBusinessPersistence::ok(default_switch_output()),
         true,
     );
-    let phone = PhoneNumber::parse("+919876543210").unwrap();
-    let err = service.login(&phone, "pw").await.unwrap_err();
+    let email = Email::parse("user@example.com").unwrap();
+    let err = service.login(&email, "pw").await.unwrap_err();
     assert!(matches!(err, AppError::Auth(AuthError::InvalidCredentials)));
 }
 
@@ -607,9 +716,33 @@ async fn login_inactive_user_returns_error() {
         MockSwitchBusinessPersistence::ok(default_switch_output()),
         true,
     );
-    let phone = PhoneNumber::parse("+919876543210").unwrap();
-    let err = service.login(&phone, "pw").await.unwrap_err();
+    let email = Email::parse("user@example.com").unwrap();
+    let err = service.login(&email, "pw").await.unwrap_err();
     assert!(matches!(err, AppError::Auth(AuthError::InactiveUser)));
+}
+
+#[tokio::test]
+async fn login_unverified_email_returns_error() {
+    let mut user = active_user();
+    user.email_verified_at = None;
+    let service = build_service(
+        MockUserRepo {
+            user: Some(user),
+            business: None,
+            businesses: vec![],
+        },
+        MockSessionPersistence::ok(default_session_output()),
+        MockRegPersistence::ok(default_reg_output()),
+        MockRotatePersistence::ok(default_rotate_output()),
+        MockRefreshLookup::new(),
+        MockAuthEventLogger::new(),
+        MockSelectionChallengePersistence::none(),
+        MockSwitchBusinessPersistence::ok(default_switch_output()),
+        true,
+    );
+    let email = Email::parse("user@example.com").unwrap();
+    let err = service.login(&email, "pw").await.unwrap_err();
+    assert!(matches!(err, AppError::Auth(AuthError::EmailNotVerified)));
 }
 
 #[tokio::test]
@@ -629,8 +762,8 @@ async fn login_inactive_membership_returns_error() {
         MockSwitchBusinessPersistence::ok(default_switch_output()),
         true,
     );
-    let phone = PhoneNumber::parse("+919876543210").unwrap();
-    let err = service.login(&phone, "pw").await.unwrap_err();
+    let email = Email::parse("user@example.com").unwrap();
+    let err = service.login(&email, "pw").await.unwrap_err();
     assert!(matches!(err, AppError::Auth(AuthError::InactiveMembership)));
 }
 
@@ -726,15 +859,15 @@ async fn select_business_inactive_business_returns_error() {
 }
 
 // ---------------------------------------------------------------------------
-// Register tests
+// Registration tests (two-step OTP flow)
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn register_success_returns_authenticated() {
+async fn complete_registration_success_returns_authenticated() {
     let service = default_service(true);
-    let phone = PhoneNumber::parse("+919876543210").unwrap();
+    let email = Email::parse("new@example.com").unwrap();
     let result = service
-        .register(&phone, "12345678", "Test User", "My Business")
+        .complete_registration(&email, "123456", "12345678", "Test User", "My Business")
         .await
         .unwrap();
 
@@ -757,41 +890,58 @@ async fn register_success_returns_authenticated() {
 }
 
 #[tokio::test]
-async fn register_weak_password_returns_error() {
-    let service = default_service(true);
-    let phone = PhoneNumber::parse("+919876543210").unwrap();
+async fn complete_registration_invalid_otp_returns_error() {
+    let mut service = default_service(true);
+    service.otp_repo = Arc::new(MockOtpRepository {
+        otp_valid: false,
+        last_sent: None,
+    });
+    let email = Email::parse("new@example.com").unwrap();
     let err = service
-        .register(&phone, "1234567", "Name", "Biz")
+        .complete_registration(&email, "000000", "12345678", "Name", "Biz")
+        .await
+        .unwrap_err();
+    assert!(matches!(err, AppError::Auth(AuthError::OtpInvalid)));
+}
+
+#[tokio::test]
+async fn complete_registration_weak_password_returns_error() {
+    let service = default_service(true);
+    let email = Email::parse("new@example.com").unwrap();
+    let err = service
+        .complete_registration(&email, "123456", "1234567", "Name", "Biz")
         .await
         .unwrap_err();
     assert!(matches!(err, AppError::Auth(AuthError::WeakPassword)));
 }
 
 #[tokio::test]
-async fn register_weak_password_unicode_8_chars_allowed() {
+async fn complete_registration_weak_password_unicode_8_chars_allowed() {
     let service = default_service(true);
-    let phone = PhoneNumber::parse("+919876543210").unwrap();
+    let email = Email::parse("new@example.com").unwrap();
     let emoji_pw = "😀😁😂😃😄😅😆😇";
     assert_eq!(emoji_pw.chars().count(), 8);
-    let result = service.register(&phone, emoji_pw, "Name", "Biz").await;
+    let result = service
+        .complete_registration(&email, "123456", emoji_pw, "Name", "Biz")
+        .await;
     assert!(result.is_ok());
 }
 
 #[tokio::test]
-async fn register_weak_password_unicode_7_chars_rejected() {
+async fn complete_registration_weak_password_unicode_7_chars_rejected() {
     let service = default_service(true);
-    let phone = PhoneNumber::parse("+919876543210").unwrap();
+    let email = Email::parse("new@example.com").unwrap();
     let emoji_pw = "😀😁😂😃😄😅😆";
     assert_eq!(emoji_pw.chars().count(), 7);
     let err = service
-        .register(&phone, emoji_pw, "Name", "Biz")
+        .complete_registration(&email, "123456", emoji_pw, "Name", "Biz")
         .await
         .unwrap_err();
     assert!(matches!(err, AppError::Auth(AuthError::WeakPassword)));
 }
 
 #[tokio::test]
-async fn register_duplicate_phone_returns_error() {
+async fn complete_registration_duplicate_email_returns_error() {
     let service = build_service(
         MockUserRepo {
             user: Some(active_user()),
@@ -799,7 +949,7 @@ async fn register_duplicate_phone_returns_error() {
             businesses: one_business(),
         },
         MockSessionPersistence::ok(default_session_output()),
-        MockRegPersistence::err(AuthError::PhoneAlreadyRegistered),
+        MockRegPersistence::err(AuthError::EmailAlreadyRegistered),
         MockRotatePersistence::ok(default_rotate_output()),
         MockRefreshLookup::new(),
         MockAuthEventLogger::new(),
@@ -807,15 +957,60 @@ async fn register_duplicate_phone_returns_error() {
         MockSwitchBusinessPersistence::ok(default_switch_output()),
         true,
     );
-    let phone = PhoneNumber::parse("+919876543210").unwrap();
+    let email = Email::parse("user@example.com").unwrap();
     let err = service
-        .register(&phone, "12345678", "Name", "Biz")
+        .complete_registration(&email, "123456", "12345678", "Name", "Biz")
         .await
         .unwrap_err();
     assert!(matches!(
         err,
-        AppError::Auth(AuthError::PhoneAlreadyRegistered)
+        AppError::Auth(AuthError::EmailAlreadyRegistered)
     ));
+}
+
+#[tokio::test]
+async fn initiate_registration_weak_password_returns_error() {
+    let service = default_service(true);
+    let email = Email::parse("new@example.com").unwrap();
+    let err = service
+        .initiate_registration(&email, "1234567", "Name", "Biz", None)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, AppError::Auth(AuthError::WeakPassword)));
+}
+
+#[tokio::test]
+async fn resend_otp_too_soon_returns_error() {
+    let recent = Utc::now() - Duration::seconds(10);
+    let mut service = default_service(true);
+    service.otp_repo = Arc::new(MockOtpRepository {
+        otp_valid: true,
+        last_sent: Some(recent),
+    });
+    let email = Email::parse("user@example.com").unwrap();
+    let err = service
+        .resend_otp(&email, "verify_registration", None)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        AppError::Auth(AuthError::ResendTooSoon { .. })
+    ));
+}
+
+#[tokio::test]
+async fn resend_otp_after_cooldown_succeeds() {
+    let old = Utc::now() - Duration::seconds(90);
+    let mut service = default_service(true);
+    service.otp_repo = Arc::new(MockOtpRepository {
+        otp_valid: true,
+        last_sent: Some(old),
+    });
+    let email = Email::parse("user@example.com").unwrap();
+    service
+        .resend_otp(&email, "verify_registration", None)
+        .await
+        .unwrap();
 }
 
 // ---------------------------------------------------------------------------

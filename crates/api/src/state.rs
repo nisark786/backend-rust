@@ -1,5 +1,7 @@
 //! Shared application state passed to all Axum handlers.
 
+use std::sync::Arc;
+
 use infra::jwt::JwtService;
 use infra::password::Argon2Hasher;
 use infra::refresh_token::RefreshTokenServiceImpl;
@@ -17,7 +19,7 @@ use sqlx::PgPool;
 #[derive(Clone)]
 pub struct AppState {
     pub settings: SessionSettings,
-    pub limits: std::sync::Arc<crate::guard::Limits>,
+    pub limits: Arc<crate::guard::Limits>,
     pub pool: PgPool,
     pub jwt_service: JwtService,
     pub user_repo: PgUserRepository,
@@ -31,6 +33,10 @@ pub struct AppState {
     pub me_repo: PgMeRepository,
     pub password_hasher: Argon2Hasher,
     pub refresh_token_service: RefreshTokenServiceImpl,
+    // New services initialized from environment after construction
+    pub otp_repo: Option<Arc<dyn app::auth::OtpRepository>>,
+    pub email_sender: Option<Arc<dyn app::auth::EmailSender>>,
+    pub google_verifier: Option<Arc<dyn app::auth::GoogleTokenVerifier>>,
 }
 
 impl AppState {
@@ -51,6 +57,9 @@ impl AppState {
             refresh_token_service: RefreshTokenServiceImpl,
             pool,
             jwt_service,
+            otp_repo: None,
+            email_sender: None,
+            google_verifier: None,
         }
     }
 }

@@ -20,7 +20,7 @@ impl PgUserRepository {
 impl UserRepository for PgUserRepository {
     async fn find_by_id(&self, id: Uuid) -> Result<Option<UserRow>, AppError> {
         let row = sqlx::query(
-            "SELECT id, phone_number, full_name, password_hash, is_active
+            "SELECT id, email, full_name, password_hash, is_active, email_verified_at, google_id
              FROM users
              WHERE id = $1",
         )
@@ -29,33 +29,35 @@ impl UserRepository for PgUserRepository {
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
 
-        Ok(row.map(|r| UserRow {
-            id: r.get("id"),
-            phone_number: r.get("phone_number"),
-            full_name: r.get("full_name"),
-            password_hash: r.get("password_hash"),
-            is_active: r.get("is_active"),
-        }))
+        Ok(row.map(map_user_row))
     }
 
-    async fn find_by_phone(&self, phone: &str) -> Result<Option<UserRow>, AppError> {
+    async fn find_by_email(&self, email: &str) -> Result<Option<UserRow>, AppError> {
         let row = sqlx::query(
-            "SELECT id, phone_number, full_name, password_hash, is_active
+            "SELECT id, email, full_name, password_hash, is_active, email_verified_at, google_id
              FROM users
-             WHERE phone_number = $1",
+             WHERE email = $1",
         )
-        .bind(phone)
+        .bind(email)
         .fetch_optional(&self.pool)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
 
-        Ok(row.map(|r| UserRow {
-            id: r.get("id"),
-            phone_number: r.get("phone_number"),
-            full_name: r.get("full_name"),
-            password_hash: r.get("password_hash"),
-            is_active: r.get("is_active"),
-        }))
+        Ok(row.map(map_user_row))
+    }
+
+    async fn find_by_google_id(&self, google_id: &str) -> Result<Option<UserRow>, AppError> {
+        let row = sqlx::query(
+            "SELECT id, email, full_name, password_hash, is_active, email_verified_at, google_id
+             FROM users
+             WHERE google_id = $1",
+        )
+        .bind(google_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+
+        Ok(row.map(map_user_row))
     }
 
     async fn find_business(&self, id: Uuid) -> Result<Option<BusinessRow>, AppError> {
@@ -76,8 +78,6 @@ impl UserRepository for PgUserRepository {
         }))
     }
 
-    /// Lists businesses a user belongs to by setting app.current_user_id context
-    /// inside a short transaction so the user_businesses_select RLS policy applies.
     async fn list_user_businesses(
         &self,
         user_id: Uuid,
@@ -117,5 +117,36 @@ impl UserRepository for PgUserRepository {
                 name: r.get("name"),
             })
             .collect())
+    }
+
+    async fn update_password_hash(&self, user_id: Uuid, new_hash: &str) -> Result<(), AppError> {
+        sqlx::query("UPDATE users SET password_hash = $1 WHERE id = $2")
+            .bind(new_hash)
+            .bind(user_id)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
+        Ok(())
+    }
+
+    async fn revoke_all_sessions_for_user(&self, user_id: Uuid) -> Result<(), AppError> {
+        sqlx::query("SELECT revoke_all_user_sessions($1)")
+            .bind(user_id)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
+        Ok(())
+    }
+}
+
+fn map_user_row(r: sqlx::postgres::PgRow) -> UserRow {
+    UserRow {
+        id: r.get("id"),
+        email: r.get("email"),
+        full_name: r.get("full_name"),
+        password_hash: r.get("password_hash"),
+        is_active: r.get("is_active"),
+        email_verified_at: r.get("email_verified_at"),
+        google_id: r.get("google_id"),
     }
 }

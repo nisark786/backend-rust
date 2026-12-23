@@ -6,8 +6,6 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::rbac::PhoneNumber;
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuthClaims {
     pub session_id: Uuid,
@@ -19,13 +17,26 @@ pub struct AuthClaims {
     pub iat: i64,
 }
 
+/// Short-lived JWT (5-min TTL) holding verified Google identity claims.
+/// Signed with JWT_SECRET. Used for the Google "needs business name" pending flow.
+/// Never stored in DB — avoids orphaned partial user rows.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GooglePendingClaims {
+    pub google_id: String,
+    pub email: String,
+    pub full_name: String,
+    pub exp: i64,
+    pub iat: i64,
+}
+
 #[derive(Debug, Clone)]
 pub struct TokenPair {
     pub access_token: String,
     pub refresh_token: String,
 }
 
-/// Discriminated result returned by `AuthService::login` and `AuthService::select_business`.
+/// Discriminated result returned by `AuthService::login`, `AuthService::google_sign_in`,
+/// and `AuthService::select_business`.
 #[derive(Debug, Clone)]
 pub enum LoginResult {
     Authenticated {
@@ -43,6 +54,9 @@ pub enum LoginResult {
         expires_in: u32,
         businesses: Vec<IdentifyBusinessRow>,
     },
+    /// New Google sign-in user: needs to supply a business name before account creation.
+    /// Contains a short-lived signed JWT (5-min TTL) with verified Google identity.
+    NeedsBusinessName { pending_token: String },
 }
 
 #[derive(Debug, Clone)]
@@ -54,10 +68,13 @@ pub struct RefreshResult {
 #[derive(Debug, Clone)]
 pub struct UserRow {
     pub id: Uuid,
-    pub phone_number: String,
+    pub email: String,
     pub full_name: String,
-    pub password_hash: String,
+    /// None = Google-only account; never attempt password verification against None.
+    pub password_hash: Option<String>,
     pub is_active: bool,
+    pub email_verified_at: Option<DateTime<Utc>>,
+    pub google_id: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -116,7 +133,7 @@ pub struct IdentifyBusinessRow {
 
 #[derive(Debug, Clone)]
 pub struct RegisterRequest {
-    pub phone_number: PhoneNumber,
+    pub email: String,
     pub password: String,
     pub full_name: String,
     pub business_name: String,
@@ -141,8 +158,12 @@ pub struct ConsumeChallengeOutput {
 #[derive(Debug, Clone)]
 pub struct RegistrationInput {
     pub deadline: DateTime<Utc>,
-    pub phone_number: String,
-    pub password_hash: String,
+    pub email: String,
+    /// None = Google-only account.
+    pub password_hash: Option<String>,
+    pub google_id: Option<String>,
+    /// Whether to set email_verified_at = NOW() (true for OTP-verified and Google sign-in).
+    pub email_verified: bool,
     pub full_name: String,
     pub business_name: String,
     /// SHA-256 hex hash of the generated refresh token.
@@ -207,11 +228,6 @@ pub struct RotateOutput {
 }
 
 /// Input for the atomic business-switch persistence operation.
-///
-/// The infra implementation runs two context switches in one transaction:
-/// first sets `app.current_business_id = old_business_id` to revoke the
-/// old refresh family, then switches to `new_business_id` to validate the
-/// target membership and create the new session.
 #[derive(Debug, Clone)]
 pub struct SwitchInput {
     pub old_session_id: Uuid,
@@ -239,16 +255,12 @@ pub struct SwitchOutput {
 #[derive(Debug, Clone)]
 pub struct AuthEvent {
     pub event_type: String,
-    pub phone_number: Option<String>,
+    pub email: Option<String>,
     pub user_id: Option<Uuid>,
     pub metadata: serde_json::Value,
 }
 
 /// Full session context returned by `GET /auth/me`.
-///
-/// All fields are derived from the validated JWT claims plus live DB queries for
-/// data not stored in the token (full_name, business_name, is_owner, all_locations,
-/// permissions, available businesses).
 #[derive(Debug, Clone, Serialize)]
 pub struct MeResponse {
     pub allowed_location_ids: Vec<String>,
@@ -284,10 +296,20 @@ pub enum AuthError {
     TokenReused,
     #[error("membership not found")]
     MembershipNotFound,
-    #[error("phone number is already registered")]
-    PhoneAlreadyRegistered,
+    #[error("email is already registered")]
+    EmailAlreadyRegistered,
     #[error("password must be at least 8 characters")]
     WeakPassword,
     #[error("selection challenge is invalid, expired, or already used")]
     ChallengeInvalid,
+    #[error("email address has not been verified")]
+    EmailNotVerified,
+    #[error("OTP is invalid or has expired")]
+    OtpInvalid,
+    #[error("Google sign-in token is invalid")]
+    GoogleTokenInvalid,
+    #[error("OTP was sent too recently; retry after {retry_after_seconds} seconds")]
+    ResendTooSoon { retry_after_seconds: u64 },
+    #[error("pending token is invalid or expired")]
+    PendingTokenInvalid,
 }
