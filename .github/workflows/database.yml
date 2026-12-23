@@ -1,0 +1,32 @@
+name: Database foundation
+on:
+  pull_request:
+  push:
+    branches: [main, fix/0f-backend-foundation-stabilization]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  postgres:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: rustup update stable --no-self-update && rustup default stable
+      - run: rustup component add clippy rustfmt
+      - run: cargo test --locked --workspace
+      - run: cargo check --locked --workspace --all-targets --all-features
+      - uses: actions/cache@v5
+        id: sqlx
+        with:
+          path: ~/.cargo/bin/sqlx
+          key: sqlx-cli-0.8.6-postgres-linux-x64
+      - if: steps.sqlx.outputs.cache-hit != 'true'
+        run: cargo install sqlx-cli --version 0.8.6 --locked --no-default-features --features postgres
+      - run: bash db/check-foundation.sh
+      - run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+      - name: Check formatting
+        if: always()
+        run: cargo fmt --all -- --check

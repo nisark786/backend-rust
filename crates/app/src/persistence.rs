@@ -71,12 +71,17 @@ pub trait SwitchBusinessPersistence: Send + Sync {
 /// Issues and atomically consumes single-use business selection challenges stored
 /// in the `selection_challenges` table (no RLS, no tenant context required).
 pub trait SelectionChallengePersistence: Send + Sync {
-    /// Inserts a new challenge row. Also deletes expired challenges for the user (cleanup).
+    /// Inserts a new challenge row.
     fn issue_challenge(
         &self,
         input: SelectionChallengeInput,
     ) -> impl Future<Output = Result<(), AppError>> + Send;
 
+    /// Resolve identity only. Session creation must atomically claim the challenge.
+    fn resolve_challenge(
+        &self,
+        hash: &str,
+    ) -> impl Future<Output = Result<Option<ConsumeChallengeOutput>, AppError>> + Send;
     /// Atomically marks the challenge consumed via UPDATE CTE.
     /// Returns `None` if the challenge is expired, already consumed, or not found.
     fn consume_challenge(

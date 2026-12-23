@@ -1,78 +1,53 @@
-//! Axum extractor that decodes the JWT access token from an httpOnly cookie.
-
-use app::auth::TokenService;
-use axum::extract::FromRequestParts;
-use axum::http::StatusCode;
-use axum::http::request::Parts;
-use axum::response::{IntoResponse, Response};
+//! The token identifies the row. PostgreSQL supplies live authorization.
+use crate::{error::ApiError, state::AppState};
+use app::auth::{MeRepository, TokenService};
+use axum::{extract::FromRequestParts, http::request::Parts};
 use axum_extra::extract::CookieJar;
-use domain::auth::AuthClaims;
-use serde::Serialize;
+use domain::auth::{AuthError, MeResponse};
 use uuid::Uuid;
 
-use crate::state::AppState;
-
-#[derive(Debug, Clone)]
 pub struct AuthContext {
-    pub user_id: Uuid,
-    pub business_id: Uuid,
-    pub membership_id: Uuid,
-    pub auth_version: i32,
+    pub session_id: Uuid,
+    pub me: MeResponse,
 }
 
-#[derive(Debug, Serialize)]
-struct AuthErrorBody {
-    error: String,
-}
-
-pub struct AuthRejection(String);
-
-impl IntoResponse for AuthRejection {
-    fn into_response(self) -> Response {
-        (
-            StatusCode::UNAUTHORIZED,
-            axum::Json(AuthErrorBody { error: self.0 }),
-        )
-            .into_response()
+impl AuthContext {
+    pub fn permits(&self, key: &str, location: Option<Uuid>) -> bool {
+        self.me.permissions.iter().any(|p| p == key)
+            && location.is_none_or(|id| {
+                self.me.all_locations || self.me.allowed_location_ids.contains(&id.to_string())
+            })
     }
 }
 
 impl FromRequestParts<AppState> for AuthContext {
-    type Rejection = AuthRejection;
-
-    async fn from_request_parts(
-        parts: &mut Parts,
-        state: &AppState,
-    ) -> Result<Self, Self::Rejection> {
-        let jar = CookieJar::from_request_parts(parts, state)
-            .await
-            .map_err(|_| AuthRejection("missing cookies".to_string()))?;
-
-        let access_token = jar
+    type Rejection = ApiError;
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
+        let jar = CookieJar::from_headers(&parts.headers);
+        let token = jar
             .get("access_token")
-            .ok_or_else(|| AuthRejection("missing access token".to_string()))?;
-
-        let claims = state
-            .jwt_service
-            .decode_access_token(access_token.value())
-            .map_err(|_| AuthRejection("invalid or expired token".to_string()))?;
-
-        Ok(AuthContext {
-            user_id: claims.sub,
-            business_id: claims.business_id,
-            membership_id: claims.membership_id,
-            auth_version: claims.auth_version,
-        })
-    }
-}
-
-impl From<AuthClaims> for AuthContext {
-    fn from(claims: AuthClaims) -> Self {
-        Self {
-            user_id: claims.sub,
-            business_id: claims.business_id,
-            membership_id: claims.membership_id,
-            auth_version: claims.auth_version,
+            .ok_or(app::error::AppError::Auth(AuthError::TokenExpired))?;
+        let c = state.jwt_service.decode_access_token(token.value())?;
+        let me = state
+            .me_repo
+            .get_me(
+                c.sub,
+                c.business_id,
+                c.membership_id,
+                c.session_id,
+                c.auth_version,
+            )
+            .await?;
+        if let Some(expected) = parts.headers.get("x-business-id")
+            && expected.as_bytes() != me.business_id.to_string().as_bytes()
+        {
+            return Err(ApiError(app::error::AppError::Auth(
+                AuthError::MembershipNotFound,
+            )));
         }
+        Ok(Self {
+            session_id: c.session_id,
+            me,
+        })
     }
 }

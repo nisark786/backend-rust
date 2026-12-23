@@ -8,3 +8,4 @@ pub mod session_repo;
 pub mod switch_repo;
 pub mod user_repo;
 // policy_repo is removed: policy loading is now internal to the persistence repos
+mod access;

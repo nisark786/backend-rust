@@ -124,13 +124,10 @@ pub fn evaluate_permission(
     AccessDecision::Deny
 }
 
-/// Ensures a non-owner can only grant permissions they themselves already hold.
+/// Ensures an actor can only grant permissions they themselves already hold.
 pub fn can_grant_permissions(actor: &AccessPolicy, requested: &[&str]) -> bool {
     if !actor.is_active {
         return false;
-    }
-    if actor.is_owner {
-        return true;
     }
     requested
         .iter()

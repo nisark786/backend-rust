@@ -49,7 +49,14 @@ async fn main() -> ExitCode {
     };
 
     let jwt_service = JwtService::new(config.jwt_secret.as_bytes());
-    let state = AppState::new(pool, jwt_service);
+    let mut state = AppState::new(pool, jwt_service);
+    state.settings = match api::state::SessionSettings::from_config(&config) {
+        Ok(s) => s,
+        Err(e) => {
+            error!("Configuration: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
 
     let cors = CorsLayer::new()
         .allow_origin(
@@ -69,6 +76,7 @@ async fn main() -> ExitCode {
             axum::http::header::CONTENT_TYPE,
             axum::http::header::AUTHORIZATION,
             axum::http::header::ACCEPT,
+            axum::http::HeaderName::from_static("x-business-id"),
         ])
         .allow_credentials(true);
 
@@ -88,9 +96,12 @@ async fn main() -> ExitCode {
         "starting api server"
     );
 
-    if let Err(err) = axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await
+    if let Err(err) = axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await
     {
         error!(error = %err, "server error");
         return ExitCode::FAILURE;

@@ -1,10 +1,10 @@
-//! Atomic business-switch persistence: revoke old refresh family under old context,
+//! Atomic business-switch persistence: revoke old refresh session under old context,
 //! validate target membership and create new session under new context — one transaction.
 
 use app::error::AppError;
 use app::persistence::SwitchBusinessPersistence;
 use domain::auth::{AuthError, SwitchInput, SwitchOutput};
-use sqlx::{PgPool, Row};
+use sqlx::PgPool;
 use uuid::Uuid;
 
 #[derive(Clone)]
@@ -26,66 +26,34 @@ impl SwitchBusinessPersistence for PgSwitchBusinessRepository {
             .await
             .map_err(|e| AppError::Database(e.to_string()))?;
 
-        // Phase 1 — old business context: revoke the old refresh family
-        sqlx::query("SELECT set_config('app.current_business_id', $1, true)")
-            .bind(input.old_business_id.to_string())
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| AppError::Database(e.to_string()))?;
-
-        sqlx::query(
-            "UPDATE refresh_sessions
-             SET revoked_at = now()
-             WHERE family_id = $1 AND revoked_at IS NULL",
+        use super::access::{db, load, lock, tenant};
+        if input.new_family_id != input.old_family_id {
+            return Err(AuthError::TokenRevoked.into());
+        }
+        lock(&mut tx, input.old_family_id).await?;
+        tenant(&mut tx, input.old_business_id).await?;
+        load(&mut tx, input.user_id, input.old_business_id).await?;
+        let deadline: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(
+            "UPDATE refresh_sessions SET revoked_at=now()
+WHERE id=$1 AND user_id=$2 AND family_id=$3 AND revoked_at IS NULL AND expires_at>clock_timestamp()
+RETURNING coalesce(absolute_deadline,expires_at)",
         )
-        .bind(input.old_family_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| AppError::Database(e.to_string()))?;
-
-        // Phase 2 — new business context: validate membership, create new session
-        sqlx::query("SELECT set_config('app.current_business_id', $1, true)")
-            .bind(input.new_business_id.to_string())
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| AppError::Database(e.to_string()))?;
-
-        let mem_row = sqlx::query(
-            "SELECT id, is_active, auth_version
-             FROM business_memberships
-             WHERE user_id = $1 AND business_id = $2",
-        )
+        .bind(input.old_session_id)
         .bind(input.user_id)
-        .bind(input.new_business_id)
+        .bind(input.old_family_id)
         .fetch_optional(&mut *tx)
         .await
-        .map_err(|e| AppError::Database(e.to_string()))?
-        .ok_or(AuthError::MembershipNotFound)?;
-
-        if !mem_row.get::<bool, _>("is_active") {
-            return Err(AuthError::InactiveMembership.into());
+        .map_err(db)?
+        .ok_or(AuthError::TokenRevoked)?;
+        if deadline <= chrono::Utc::now() {
+            return Err(AuthError::TokenExpired.into());
         }
-
-        let membership_id: Uuid = mem_row.get("id");
-        let auth_version: i32 = mem_row.get("auth_version");
-
-        let permissions: Vec<String> = sqlx::query_scalar(
-            "SELECT DISTINCT rp.permission_key
-             FROM membership_roles mr
-             JOIN role_permissions rp
-               ON rp.role_id = mr.role_id AND rp.business_id = mr.business_id
-             WHERE mr.membership_id = $1 AND mr.business_id = $2",
-        )
-        .bind(membership_id)
-        .bind(input.new_business_id)
-        .fetch_all(&mut *tx)
-        .await
-        .map_err(|e| AppError::Database(e.to_string()))?;
-
+        tenant(&mut tx, input.new_business_id).await?;
+        let a = load(&mut tx, input.user_id, input.new_business_id).await?;
         let new_session_id: Uuid = sqlx::query_scalar(
             "INSERT INTO refresh_sessions
-               (user_id, business_id, family_id, token_hash, expires_at)
-             VALUES ($1, $2, $3, $4, $5)
+               (user_id, business_id, family_id, token_hash, expires_at,absolute_deadline)
+             VALUES ($1, $2, $3, $4, LEAST($5::timestamptz,$6),$6)
              RETURNING id",
         )
         .bind(input.user_id)
@@ -93,6 +61,7 @@ impl SwitchBusinessPersistence for PgSwitchBusinessRepository {
         .bind(input.new_family_id)
         .bind(&input.new_token_hash)
         .bind(input.new_expires_at)
+        .bind(deadline)
         .fetch_one(&mut *tx)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
@@ -112,10 +81,12 @@ impl SwitchBusinessPersistence for PgSwitchBusinessRepository {
             .map_err(|e| AppError::Database(e.to_string()))?;
 
         Ok(SwitchOutput {
-            membership_id,
-            auth_version,
+            full_name: a.full_name,
+            business_name: a.business_name,
+            membership_id: a.id,
+            auth_version: a.version,
             new_session_id,
-            permissions,
+            permissions: a.permissions,
         })
     }
 }

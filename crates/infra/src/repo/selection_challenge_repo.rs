@@ -1,4 +1,13 @@
 //! Atomic selection challenge persistence: issue and single-use consume.
+//!
+//! Maintenance: expired selection challenges accumulate over time.
+//! Clean them up periodically using a privileged maintenance identity
+//! (tracestack_migrator or a dedicated maintenance role):
+//!
+//!   DELETE FROM selection_challenges WHERE expires_at < now() - interval '1 hour';
+//!
+//! This DELETE must NOT run on the request path under tracestack_app,
+//! which does not have DELETE privileges on selection_challenges.
 
 use app::error::AppError;
 use app::persistence::SelectionChallengePersistence;
@@ -19,16 +28,6 @@ impl PgSelectionChallengePersistence {
 
 impl SelectionChallengePersistence for PgSelectionChallengePersistence {
     async fn issue_challenge(&self, input: SelectionChallengeInput) -> Result<(), AppError> {
-        // Opportunistically clean up expired challenges for this user
-        sqlx::query(
-            "DELETE FROM selection_challenges
-             WHERE user_id = $1 AND expires_at < now() - interval '1 hour'",
-        )
-        .bind(input.user_id)
-        .execute(&self.pool)
-        .await
-        .map_err(|e| AppError::Database(e.to_string()))?;
-
         sqlx::query(
             "INSERT INTO selection_challenges (user_id, challenge_hash, expires_at)
              VALUES ($1, $2, $3)",
@@ -43,6 +42,13 @@ impl SelectionChallengePersistence for PgSelectionChallengePersistence {
         Ok(())
     }
 
+    async fn resolve_challenge(
+        &self,
+        hash: &str,
+    ) -> Result<Option<ConsumeChallengeOutput>, AppError> {
+        let id:Option<Uuid>=sqlx::query_scalar("SELECT user_id FROM selection_challenges WHERE challenge_hash=$1 AND consumed_at IS NULL AND expires_at>now()").bind(hash).fetch_optional(&self.pool).await.map_err(super::access::db)?;
+        Ok(id.map(|user_id| ConsumeChallengeOutput { user_id }))
+    }
     async fn consume_challenge(
         &self,
         challenge_hash: &str,

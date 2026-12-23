@@ -24,7 +24,7 @@ use crate::persistence::{
 // Retained port traits — simple operations that do not require transaction control
 // ---------------------------------------------------------------------------
 
-pub trait PasswordHasher: Send + Sync {
+pub trait PasswordHasher: Send + Sync + Clone + 'static {
     fn verify(&self, password: &str, hash: &str) -> Result<bool, AppError>;
     fn hash(&self, password: &str) -> Result<String, AppError>;
 }
@@ -66,20 +66,20 @@ pub trait UserRepository: Send + Sync {
 
 /// Full session context query for `GET /auth/me`.
 ///
-/// Sets both `app.current_business_id` (for membership/policy queries) and
-/// `app.current_user_id` (for the businesses list) in a single transaction.
+/// Uses separate transactions for tenant access and membership discovery.
 pub trait MeRepository: Send + Sync {
     fn get_me(
         &self,
         user_id: Uuid,
         business_id: Uuid,
         membership_id: Uuid,
+        session_id: Uuid,
         auth_version: i32,
     ) -> impl Future<Output = Result<domain::auth::MeResponse, AppError>> + Send;
 }
 
 /// Refresh token lookups and family revocation.
-/// `find_by_hash` uses the permissive `refresh_read` SELECT policy (no context).
+/// `find_by_hash` uses the restricted session resolver before tenant selection.
 /// `revoke_family` requires the session's business_id to set tenant context for UPDATE.
 pub trait RefreshTokenLookup: Send + Sync {
     fn find_by_hash(
@@ -126,6 +126,9 @@ where
     pub auth_event_logger: AEL,
     pub selection_challenge_persistence: SCP,
     pub switch_persistence: SWB,
+    pub access_ttl: chrono::Duration,
+    pub absolute_ttl: chrono::Duration,
+    pub challenge_ttl: chrono::Duration,
     pub refresh_token_ttl: chrono::Duration,
 }
 
@@ -155,15 +158,29 @@ where
         phone_number: &domain::rbac::PhoneNumber,
         password: &str,
     ) -> Result<LoginResult, AppError> {
-        let user = self
-            .users
-            .find_by_phone(phone_number.as_str())
-            .await?
-            .ok_or(AuthError::InvalidCredentials)?;
-
-        if !self.password_hasher.verify(password, &user.password_hash)? {
+        let candidate = self.users.find_by_phone(phone_number.as_str()).await?;
+        let hasher = self.password_hasher.clone();
+        let secret = password.to_owned();
+        let encoded = candidate.as_ref().map(|u| u.password_hash.clone());
+        let matched = password_work(move || match encoded {
+            Some(hash) => hasher.verify(&secret, &hash),
+            // An unknown account still incurs the configured password workload.
+            None => hasher.hash(&secret).map(|_| false),
+        })
+        .await?;
+        if !matched {
+            let _ = self
+                .auth_event_logger
+                .log_event(domain::auth::AuthEvent {
+                    event_type: "auth.login_failed".into(),
+                    phone_number: None,
+                    user_id: candidate.as_ref().map(|u| u.id),
+                    metadata: serde_json::json!({}),
+                })
+                .await;
             return Err(AuthError::InvalidCredentials.into());
         }
+        let user = candidate.ok_or(AuthError::InvalidCredentials)?;
 
         if !user.is_active {
             return Err(AuthError::InactiveUser.into());
@@ -178,7 +195,7 @@ where
         if businesses.len() == 1 {
             let biz = &businesses[0];
             let result = self
-                .create_authenticated_session(user.id, biz.id, &user.full_name, &biz.name)
+                .create_authenticated_session(user.id, biz.id, &user.full_name, &biz.name, None)
                 .await?;
 
             let _ = self
@@ -203,7 +220,7 @@ where
             .issue_challenge(SelectionChallengeInput {
                 user_id: user.id,
                 challenge_hash,
-                expires_at: now + chrono::Duration::minutes(5),
+                expires_at: now + self.challenge_ttl,
             })
             .await?;
 
@@ -219,7 +236,7 @@ where
 
         Ok(LoginResult::BusinessSelectionRequired {
             challenge_token: raw_challenge,
-            expires_in: 300,
+            expires_in: self.challenge_ttl.num_seconds() as u32,
             businesses,
         })
     }
@@ -236,7 +253,7 @@ where
 
         let consumed: ConsumeChallengeOutput = self
             .selection_challenge_persistence
-            .consume_challenge(&challenge_hash)
+            .resolve_challenge(&challenge_hash)
             .await?
             .ok_or(AuthError::ChallengeInvalid)?;
 
@@ -245,9 +262,12 @@ where
             .find_by_id(consumed.user_id)
             .await?
             .ok_or_else(|| {
-                AppError::Internal("user not found after challenge consumption".into())
+                AppError::Internal("user not found during challenge selection".into())
             })?;
 
+        if !user.is_active {
+            return Err(AuthError::InactiveUser.into());
+        }
         let business = self
             .users
             .find_business(business_id)
@@ -264,6 +284,7 @@ where
                 business_id,
                 &user.full_name,
                 &business.name,
+                Some(challenge_hash),
             )
             .await?;
 
@@ -335,11 +356,12 @@ where
             .await?;
 
         let claims = AuthClaims {
+            session_id: rotate_out.new_session_id,
             sub: session.user_id,
             business_id: session.business_id,
             membership_id: rotate_out.membership_id,
             auth_version: rotate_out.auth_version,
-            exp: (now + chrono::Duration::minutes(15)).timestamp(),
+            exp: (now + self.access_ttl).timestamp(),
             iat: now.timestamp(),
         };
         let access_token = self.token_service.issue_access_token(&claims)?;
@@ -378,7 +400,9 @@ where
             return Err(AuthError::WeakPassword.into());
         }
 
-        let password_hash = self.password_hasher.hash(password)?;
+        let hasher = self.password_hasher.clone();
+        let secret = password.to_owned();
+        let password_hash = password_work(move || hasher.hash(&secret)).await?;
 
         let now = Utc::now();
         let raw_refresh = self.refresh_token_service.generate();
@@ -388,6 +412,7 @@ where
         let reg_out = self
             .reg_persistence
             .create_registration(RegistrationInput {
+                deadline: now + self.absolute_ttl,
                 phone_number: phone_number.as_str().to_string(),
                 password_hash,
                 full_name: full_name.to_string(),
@@ -399,11 +424,12 @@ where
             .await?;
 
         let claims = AuthClaims {
+            session_id: reg_out.session_id,
             sub: reg_out.user_id,
             business_id: reg_out.business_id,
             membership_id: reg_out.membership_id,
             auth_version: reg_out.auth_version,
-            exp: (now + chrono::Duration::minutes(15)).timestamp(),
+            exp: (now + self.access_ttl).timestamp(),
             iat: now.timestamp(),
         };
         let access_token = self.token_service.issue_access_token(&claims)?;
@@ -455,12 +481,7 @@ where
         Ok(())
     }
 
-    /// Switch the authenticated user to a different business (or re-authenticate to the
-    /// same one). Requires a valid, non-expired, non-revoked refresh token so the
-    /// operation knows which session family to revoke.
-    ///
-    /// For same-business switches the old family is still revoked and a fresh session is
-    /// created — the user remains in the same business with new tokens.
+    /// Replace the current session while retaining the browser family.
     pub async fn switch_business(
         &self,
         raw_refresh_token: &str,
@@ -485,11 +506,12 @@ where
         let now = Utc::now();
         let new_raw_refresh = self.refresh_token_service.generate();
         let new_hash = self.refresh_token_service.hash(&new_raw_refresh);
-        let new_family_id = Uuid::new_v4();
+        let new_family_id = session.family_id;
 
         let switch_out = self
             .switch_persistence
             .switch_business(SwitchInput {
+                old_session_id: session.id,
                 user_id: session.user_id,
                 old_business_id: session.business_id,
                 old_family_id: session.family_id,
@@ -500,24 +522,13 @@ where
             })
             .await?;
 
-        let user = self
-            .users
-            .find_by_id(session.user_id)
-            .await?
-            .ok_or_else(|| AppError::Internal("user not found after switch".into()))?;
-
-        let business = self
-            .users
-            .find_business(target_business_id)
-            .await?
-            .ok_or(AuthError::MembershipNotFound)?;
-
         let claims = AuthClaims {
+            session_id: switch_out.new_session_id,
             sub: session.user_id,
             business_id: target_business_id,
             membership_id: switch_out.membership_id,
             auth_version: switch_out.auth_version,
-            exp: (now + chrono::Duration::minutes(15)).timestamp(),
+            exp: (now + self.access_ttl).timestamp(),
             iat: now.timestamp(),
         };
         let access_token = self.token_service.issue_access_token(&claims)?;
@@ -538,8 +549,8 @@ where
         Ok(LoginResult::Authenticated {
             user_id: session.user_id,
             business_id: target_business_id,
-            full_name: user.full_name,
-            business_name: business.name,
+            full_name: switch_out.full_name,
+            business_name: switch_out.business_name,
             permissions: switch_out.permissions,
             tokens: TokenPair {
                 access_token,
@@ -558,6 +569,7 @@ where
         business_id: Uuid,
         full_name: &str,
         business_name: &str,
+        challenge: Option<String>,
     ) -> Result<LoginResult, AppError> {
         let now = Utc::now();
         let raw_refresh = self.refresh_token_service.generate();
@@ -567,6 +579,8 @@ where
         let session_out = self
             .session_persistence
             .create_session(SessionInput {
+                challenge,
+                deadline: now + self.absolute_ttl,
                 user_id,
                 business_id,
                 token_hash,
@@ -576,11 +590,12 @@ where
             .await?;
 
         let claims = AuthClaims {
+            session_id: session_out.session_id,
             sub: user_id,
             business_id,
             membership_id: session_out.membership_id,
             auth_version: session_out.auth_version,
-            exp: (now + chrono::Duration::minutes(15)).timestamp(),
+            exp: (now + self.access_ttl).timestamp(),
             iat: now.timestamp(),
         };
         let access_token = self.token_service.issue_access_token(&claims)?;
@@ -597,4 +612,21 @@ where
             },
         })
     }
+}
+
+// Hold admission through completion even if the HTTP request is cancelled.
+async fn password_work<T: Send + 'static>(
+    job: impl FnOnce() -> Result<T, AppError> + Send + 'static,
+) -> Result<T, AppError> {
+    static CAP: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+    let permit = CAP
+        .acquire()
+        .await
+        .map_err(|_| AppError::Internal("password queue closed".into()))?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        job()
+    })
+    .await
+    .map_err(|_| AppError::Internal("password worker failed".into()))?
 }

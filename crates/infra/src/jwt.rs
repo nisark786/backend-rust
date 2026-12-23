@@ -28,6 +28,7 @@ impl TokenService for JwtService {
 
     fn decode_access_token(&self, token: &str) -> Result<AuthClaims, AppError> {
         let mut validation = Validation::default();
+        validation.leeway = 0;
         validation.set_required_spec_claims(&["exp", "sub"]);
 
         let data = decode::<AuthClaims>(token, &self.decoding_key, &validation)

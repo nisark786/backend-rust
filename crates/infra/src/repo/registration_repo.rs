@@ -105,15 +105,15 @@ impl RegisterPersistence for PgRegistrationPersistence {
         .map_err(|e| AppError::Database(e.to_string()))?;
 
         let session_id: Uuid = sqlx::query_scalar(
-            "INSERT INTO refresh_sessions (user_id, business_id, family_id, token_hash, expires_at)
-             VALUES ($1, $2, $3, $4, $5)
+            "INSERT INTO refresh_sessions (user_id, business_id, family_id, token_hash, expires_at,absolute_deadline)
+             VALUES ($1, $2, $3, $4, LEAST($5::timestamptz,$6),$6)
              RETURNING id",
         )
         .bind(user_id)
         .bind(business_id)
         .bind(input.family_id)
         .bind(&input.token_hash)
-        .bind(input.expires_at)
+        .bind(input.expires_at).bind(input.deadline)
         .fetch_one(&mut *tx)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
@@ -128,13 +128,7 @@ impl RegisterPersistence for PgRegistrationPersistence {
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
 
-        // Collect all permission keys for JWT claims (owner has all)
-        let permissions: Vec<String> =
-            sqlx::query_scalar("SELECT key FROM permissions ORDER BY key")
-                .fetch_all(&mut *tx)
-                .await
-                .map_err(|e| AppError::Database(e.to_string()))?;
-
+        let a = super::access::load(&mut tx, user_id, business_id).await?;
         tx.commit()
             .await
             .map_err(|e| AppError::Database(e.to_string()))?;
@@ -143,9 +137,9 @@ impl RegisterPersistence for PgRegistrationPersistence {
             user_id,
             business_id,
             membership_id,
-            auth_version: 1,
-            is_owner: true,
-            permissions,
+            auth_version: a.version,
+            is_owner: a.owner,
+            permissions: a.permissions,
             session_id,
         })
     }
