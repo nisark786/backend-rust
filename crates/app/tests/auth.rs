@@ -645,7 +645,7 @@ async fn select_business_success_returns_authenticated() {
         MockUserRepo {
             user: Some(active_user()),
             business: Some(active_business()),
-            businesses: vec![],
+            businesses: one_business(),
         },
         MockSessionPersistence::ok(default_session_output()),
         MockRegPersistence::ok(default_reg_output()),

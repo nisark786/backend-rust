@@ -278,6 +278,11 @@ where
             return Err(AuthError::InactiveBusiness.into());
         }
 
+        let member_businesses = self.users.list_user_businesses(consumed.user_id).await?;
+        if !member_businesses.iter().any(|b| b.id == business_id) {
+            return Err(AuthError::MembershipNotFound.into());
+        }
+
         let result = self
             .create_authenticated_session(
                 consumed.user_id,
@@ -337,6 +342,15 @@ where
 
         if session.expires_at < Utc::now() {
             return Err(AuthError::TokenExpired.into());
+        }
+
+        let user = self
+            .users
+            .find_by_id(session.user_id)
+            .await?
+            .ok_or(AuthError::InvalidCredentials)?;
+        if !user.is_active {
+            return Err(AuthError::InactiveUser.into());
         }
 
         let now = Utc::now();
